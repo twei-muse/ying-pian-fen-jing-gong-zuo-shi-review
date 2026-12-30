@@ -573,8 +573,10 @@ function ProjectDetailView({
     onSuccess: (r) => {
       invalidate();
       showToast(
-        r.pendingCleanup > 0
-          ? "圖片已上傳；舊圖暫時刪不掉，已排入待清理，之後會自動重試。"
+        r.pendingCleanup >= 10
+          ? `圖片已上傳；待清理圖片已累積 ${r.pendingCleanup} 筆異常偏多，之後會自動重試，請留意。`
+          : r.pendingCleanup > 0
+            ? "圖片已上傳；舊圖暫時刪不掉，已排入待清理，之後會自動重試。"
           : "圖片已上傳並保存。",
       );
     },
@@ -588,8 +590,10 @@ function ProjectDetailView({
     onSuccess: (r) => {
       invalidate();
       showToast(
-        r.pendingCleanup > 0
-          ? "圖片已移除；檔案暫時刪不掉，已排入待清理，之後會自動重試。"
+        r.pendingCleanup >= 10
+          ? `圖片已移除；待清理圖片已累積 ${r.pendingCleanup} 筆異常偏多，之後會自動重試，請留意。`
+          : r.pendingCleanup > 0
+            ? "圖片已移除；檔案暫時刪不掉，已排入待清理，之後會自動重試。"
           : "圖片已移除。",
       );
     },
@@ -602,8 +606,10 @@ function ProjectDetailView({
     onSuccess: (r) => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       showToast(
-        r.pendingCleanup > 0
-          ? "專案已刪除；部分圖片暫時刪不掉，已排入待清理，之後會自動重試。"
+        r.pendingCleanup >= 10
+          ? `專案已刪除；待清理圖片已累積 ${r.pendingCleanup} 筆異常偏多，之後會自動重試，請留意。`
+          : r.pendingCleanup > 0
+            ? "專案已刪除；部分圖片暫時刪不掉，已排入待清理，之後會自動重試。"
           : "專案已刪除。",
       );
       onBack();

@@ -473,6 +473,13 @@ async function processCleanup(ctx: Ctx): Promise<void> {
           continue;
         }
       }
+      if (projectPrefix) {
+        const latest = await referencedImageKeys(ctx, projectPrefix);
+        if (latest.has(row.blobKey)) {
+          await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
+          continue;
+        }
+      }
       await ctx.blobs.delete(row.blobKey);
       await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
     } catch {
@@ -1398,7 +1405,7 @@ export const Actions = {
         }
       }
       ctx.invalidateQueries();
-      return { ok: true, imageUrl: await blobUrl(ctx, key), pendingCleanup };
+      return { ok: true, imageUrl: await blobUrl(ctx, key), pendingCleanup: Math.max(pendingCleanup, await pendingCleanupCount(ctx)) };
     },
   }),
 
@@ -1480,7 +1487,7 @@ export const Actions = {
         }
       }
       ctx.invalidateQueries();
-      return { ok: true, pendingCleanup };
+      return { ok: true, pendingCleanup: Math.max(pendingCleanup, await pendingCleanupCount(ctx)) };
     },
   }),
 
