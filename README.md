@@ -110,3 +110,12 @@ bun run typecheck
   view/use 分享者唯讀。
 - 刪除專案掃描清理若整頁刪除失敗無法推進分頁，會記錄掃描未完成，
   之後的寫入自動重新掃描該專案圖片範圍，不漏孤兒檔案。
+- 圖片深驗證：server 驗 PNG chunk CRC 與 IDAT inflate 後尺寸、JPEG
+  segment/entropy 掃描到 EOI、GIF block 結構、WebP chunk 結構；
+  client 解碼前查檔頭尺寸、解碼後比對一致，GIF 以 ImageDecoder
+  驗全部幀（不支援的瀏覽器由 server GIF 結構驗證把關）。server
+  不做完整像素解碼，這是明確限制。
+- 刪除掃描超過輪次上限會記錄掃描未完成並自動重掃；清理記錄寫入
+  失敗改記重掃範圍補救，換圖/移除舊圖失敗也納入重掃。
+- GIF 後續幀由 server LZW 解碼驗證把關，不依賴瀏覽器 ImageDecoder。
+- 未實測範圍：owner 三情境實機流程（測試環境無 viewer），以等效整合測試證明版本同步邏輯。

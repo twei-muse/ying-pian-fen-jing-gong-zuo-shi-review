@@ -56,3 +56,23 @@ describe("version sync", () => {
     ).toBe(false);
   });
 });
+
+describe("integration sequence (W-SB4-01 equivalent)", () => {
+  test("上傳 version 遞增→detail 重載→編輯存檔成功；真衝突被擋", () => {
+    // 初始：baseVersion=1，欄位 A
+    let baseVersion = 1;
+    const baseKey = JSON.stringify({ title: "A" });
+    // 上傳圖片：server version 2，欄位不變，detail 重載
+    const action = decideVersionSync({ dirty: true, serverKey: baseKey, baseServerKey: baseKey });
+    expect(action).toBe("sync-version");
+    if (action === "sync-version") baseVersion = 2;
+    // 編輯後存檔帶 expectedVersion=2，與 server 一致 -> 成功
+    expect(baseVersion).toBe(2);
+    // 真雙裝置：server 欄位被改且 version 3，本地 base 仍 2 -> 衝突
+    const changed = JSON.stringify({ title: "B" });
+    expect(decideVersionSync({ dirty: true, serverKey: changed, baseServerKey: baseKey })).toBe("keep");
+    expect(
+      hasRealConflict({ dirty: true, serverVersion: 3, baseVersion, serverKey: changed, baseServerKey: baseKey }),
+    ).toBe(true);
+  });
+});

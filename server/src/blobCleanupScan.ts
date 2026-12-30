@@ -32,5 +32,6 @@ export async function scanDeleteBlobs(args: {
       }
     }
   }
-  return { deleted, failed: failedKeys.size, scanFailed, scanIncomplete: false };
+  // 輪次上限用完仍未掃空：標記未完成，呼叫端記錄待重掃，不靜默漏掃。
+  return { deleted, failed: failedKeys.size, scanFailed, scanIncomplete: !scanFailed };
 }

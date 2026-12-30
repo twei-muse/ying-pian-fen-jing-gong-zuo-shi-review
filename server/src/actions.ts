@@ -258,8 +258,16 @@ async function deleteBlobTracked(ctx: Ctx, key: string, reason: string): Promise
         .values({ blobKey: key, reason })
         .onConflictDoNothing();
     } catch {
-      // 主操作已成功：不拋錯讓成功看起來像失敗，也不暴露 blob key。
-      // 回傳 false 讓呼叫端以 pendingCleanup 數量提示，之後寫入會再掃描/重試。
+      // 個別記錄寫不進：改記 scan: 前綴重掃記錄補救（之後寫入重掃該範圍），
+      // 主操作不顯示失敗、不暴露 blob key。
+      const match = key.match(/^(projects\/\d+\/).*/);
+      if (match?.[1]) {
+        await db
+          .insert(schema.blobCleanup)
+          .values({ blobKey: `scan:${match[1]}`, reason: `${reason}（記錄補救重掃）` })
+          .onConflictDoNothing()
+          .catch(() => undefined);
+      }
     }
     return false;
   }
@@ -269,7 +277,18 @@ async function deleteBlobTracked(ctx: Ctx, key: string, reason: string): Promise
 async function processCleanup(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.blobCleanup).limit(20).catch(() => []);
-  for (const row of rows) {
+  const ordered = [...rows].sort((a, b) =>
+    a.blobKey.startsWith("scan:") === b.blobKey.startsWith("scan:") ? 0 : a.blobKey.startsWith("scan:") ? -1 : 1,
+  );
+  const scannedPrefixes: string[] = [];
+  for (const row of ordered) {
+    // 已被 scan 重掃涵蓋的個別 key 不重複嘗試（scan 成功會清掉，失敗已記錄）。
+    if (
+      !row.blobKey.startsWith("scan:") &&
+      scannedPrefixes.some((prefix) => row.blobKey.startsWith(prefix))
+    ) {
+      continue;
+    }
     try {
       if (row.blobKey.startsWith("scan:")) {
         const prefix = row.blobKey.slice("scan:".length);
@@ -277,6 +296,7 @@ async function processCleanup(ctx: Ctx): Promise<void> {
           list: async () => (await ctx.blobs.list(prefix)).map((item) => item.key),
           deleteOne: (key) => deleteBlobTracked(ctx, key, "待清理重掃"),
         });
+        scannedPrefixes.push(prefix);
         if (!scan.scanFailed && !scan.scanIncomplete && scan.failed === 0) {
           await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
         } else {
@@ -489,49 +509,272 @@ function imageDimensions(bytes: Uint8Array, mime: string): { w: number; h: numbe
   return null;
 }
 
-/** 結構完整性驗證：擋偽造檔頭的損壞圖（完整解碼由 client 上傳前執行）。 */
-function validateImageStructure(bytes: Uint8Array, mime: string): void {
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array, start: number, end: number): number {
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    crc = (CRC_TABLE[(crc ^ (bytes[i] ?? 0)) & 0xff] ?? 0) ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+async function inflateZlib(data: Uint8Array): Promise<Uint8Array | null> {
+  try {
+    const stream = new Blob([data.slice().buffer as ArrayBuffer])
+      .stream()
+      .pipeThrough(new DecompressionStream("deflate"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+
+/** GIF LZW 解碼驗證：code stream 必須能解出恰好 expectedPixels 個像素。 */
+function validateGifLzw(data: Uint8Array, minCodeSize: number, expectedPixels: number): boolean {
+  if (minCodeSize < 2 || minCodeSize > 8 || expectedPixels <= 0) return false;
+  const clearCode = 1 << minCodeSize;
+  const eoiCode = clearCode + 1;
+  let codeSize = minCodeSize + 1;
+  let nextCode = eoiCode + 1;
+  let table: number[][] = [];
+  const resetTable = () => {
+    table = Array.from({ length: clearCode }, (_, i) => [i]);
+    table.push([], []); // clear / eoi placeholders
+    codeSize = minCodeSize + 1;
+    nextCode = eoiCode + 1;
+  };
+  resetTable();
+  let bitPos = 0;
+  const readCode = (): number | null => {
+    const bytePos = Math.floor(bitPos / 8);
+    if (bytePos >= data.length) return null;
+    let value = 0;
+    for (let i = 0; i < codeSize; i++) {
+      const bitIndex = bitPos + i;
+      const byte = data[Math.floor(bitIndex / 8)] ?? 0;
+      if ((byte >> (bitIndex % 8)) & 1) value |= 1 << i;
+    }
+    bitPos += codeSize;
+    return value;
+  };
+  let prev: number[] | null = null;
+  let pixels = 0;
+  for (;;) {
+    const code = readCode();
+    if (code === null) return false;
+    if (code === clearCode) {
+      resetTable();
+      prev = null;
+      continue;
+    }
+    if (code === eoiCode) break;
+    let entry: number[];
+    if (prev === null) {
+      const first = table[code];
+      if (!first) return false;
+      entry = first;
+    } else if (code < nextCode && table[code]) {
+      entry = table[code] as number[];
+    } else if (code === nextCode) {
+      entry = [...prev, prev[0] ?? 0];
+    } else {
+      return false;
+    }
+    pixels += entry.length;
+    if (pixels > expectedPixels) return false;
+    if (prev !== null && nextCode < 4096) {
+      table[nextCode] = [...prev, entry[0] ?? 0];
+      nextCode++;
+      if (nextCode === 1 << codeSize && codeSize < 12) codeSize++;
+    }
+    prev = entry;
+  }
+  return pixels === expectedPixels;
+}
+
+/**
+ * 結構深驗證：PNG chunk CRC＋IDAT inflate 尺寸、JPEG segment/entropy 掃描、
+ * GIF block 結構、WebP chunk 結構。完整像素解碼由 client 上傳前執行。
+ */
+async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<void> {
   const bad = () => {
     throw new Error("圖片結構不完整或已損壞，請換一張完整的圖片再上傳。");
   };
   if (mime === "image/png") {
     let o = 8;
-    let seenIdat = false;
+    let seenIhdr = false;
     let seenIend = false;
+    const idatParts: Uint8Array[] = [];
+    let width = 0;
+    let height = 0;
+    let bitDepth = 8;
+    let colorType = 6;
+    let interlace = 0;
     while (o + 12 <= bytes.length) {
       const len = readU32BE(bytes, o);
       const type = String.fromCharCode(bytes[o + 4] ?? 0, bytes[o + 5] ?? 0, bytes[o + 6] ?? 0, bytes[o + 7] ?? 0);
       if (o + 12 + len > bytes.length) bad();
-      if (type === "IDAT") seenIdat = true;
+      const expectedCrc = readU32BE(bytes, o + 8 + len);
+      if (crc32(bytes, o + 4, o + 8 + len) !== expectedCrc) bad();
+      if (!seenIhdr && type !== "IHDR") bad();
+      if (type === "IHDR") {
+        if (len !== 13) bad();
+        width = readU32BE(bytes, o + 8);
+        height = readU32BE(bytes, o + 12);
+        bitDepth = bytes[o + 16] ?? 0;
+        colorType = bytes[o + 17] ?? 0;
+        interlace = bytes[o + 20] ?? 0;
+        seenIhdr = true;
+      }
+      if (type === "IDAT") idatParts.push(bytes.slice(o + 8, o + 8 + len));
       if (type === "IEND") {
         seenIend = true;
         break;
       }
       o += 12 + len;
     }
-    if (!seenIdat || !seenIend) bad();
+    if (!seenIhdr || !seenIend || idatParts.length === 0) bad();
+    const idat = new Uint8Array(idatParts.reduce((n, part) => n + part.length, 0));
+    let offset = 0;
+    for (const part of idatParts) {
+      idat.set(part, offset);
+      offset += part.length;
+    }
+    const raw = await inflateZlib(idat);
+    if (!raw) bad();
+    if (interlace === 0 && raw) {
+      const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : 4;
+      const rowBytes = Math.ceil((width * channels * bitDepth) / 8);
+      if (raw.length !== height * (1 + rowBytes)) bad();
+    }
   } else if (mime === "image/jpeg") {
-    // 需有 SOS（掃描資料）且以 EOI 結尾。
+    let o = 2;
+    let seenSof = false;
     let seenSos = false;
-    for (let i = 0; i + 1 < bytes.length; i++) {
-      if (bytes[i] === 0xff && bytes[i + 1] === 0xda) {
-        seenSos = true;
+    let seenEoi = false;
+    while (o + 4 <= bytes.length) {
+      if (bytes[o] !== 0xff) bad();
+      let marker = bytes[o + 1] ?? 0;
+      while (marker === 0xff) {
+        o++;
+        marker = bytes[o + 1] ?? 0;
+      }
+      if (marker === 0xd9) {
+        seenEoi = true;
         break;
       }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        o += 2;
+        continue;
+      }
+      const len = readU16BE(bytes, o + 2);
+      if (len < 2 || o + 2 + len > bytes.length) bad();
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        seenSof = true;
+      }
+      o += 2 + len;
+      if (marker === 0xda) {
+        if (!seenSof) bad();
+        seenSos = true;
+        // entropy 掃描：FF00 是跳脫、FFD0-D7 是 restart，其餘 FFxx 是下一個 marker。
+        while (o + 1 < bytes.length) {
+          if (bytes[o] === 0xff) {
+            const next = bytes[o + 1] ?? 0;
+            if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
+              o += 2;
+              continue;
+            }
+            break;
+          }
+          o++;
+        }
+      }
     }
-    const endsEoi =
-      bytes.length >= 2 && bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9;
-    if (!seenSos || !endsEoi) bad();
+    if (!seenSof || !seenSos || !seenEoi) bad();
   } else if (mime === "image/gif") {
-    if (bytes.length < 14 || bytes[bytes.length - 1] !== 0x3b) bad();
+    if (bytes.length < 14) bad();
+    let o = 13;
+    const packed = bytes[10] ?? 0;
+    if (packed & 0x80) o += 3 * 2 ** ((packed & 0x07) + 1);
+    let images = 0;
+    let seenTrailer = false;
+    const skipSubBlocks = () => {
+      while (o < bytes.length) {
+        const size = bytes[o] ?? 0;
+        o++;
+        if (size === 0) return;
+        o += size;
+        if (o > bytes.length) bad();
+      }
+      bad();
+    };
+    while (o < bytes.length) {
+      const introducer = bytes[o] ?? 0;
+      o++;
+      if (introducer === 0x3b) {
+        seenTrailer = true;
+        break;
+      }
+      if (introducer === 0x21) {
+        o++; // extension label
+        skipSubBlocks();
+      } else if (introducer === 0x2c) {
+        if (o + 9 > bytes.length) bad();
+        const imgPacked = bytes[o + 8] ?? 0;
+        const imgW = readU16LE(bytes, o + 4);
+        const imgH = readU16LE(bytes, o + 6);
+        o += 9;
+        if (imgPacked & 0x80) o += 3 * 2 ** ((imgPacked & 0x07) + 1);
+        const minCodeSize = bytes[o] ?? 0;
+        o++;
+        // 收集 sub-blocks 並做 LZW 解碼驗證，後續幀資料損壞也會被擋。
+        const dataParts: number[] = [];
+        while (o < bytes.length) {
+          const size = bytes[o] ?? 0;
+          o++;
+          if (size === 0) break;
+          if (o + size > bytes.length) bad();
+          for (let i = 0; i < size; i++) dataParts.push(bytes[o + i] ?? 0);
+          o += size;
+        }
+        if (!validateGifLzw(new Uint8Array(dataParts), minCodeSize, imgW * imgH)) bad();
+        images++;
+      } else {
+        bad();
+      }
+    }
+    if (!seenTrailer || images === 0) bad();
   } else if (mime === "image/webp") {
     const riffSize =
       (bytes[4] ?? 0) | ((bytes[5] ?? 0) << 8) | ((bytes[6] ?? 0) << 16) | ((bytes[7] ?? 0) << 24);
     if (riffSize + 8 > bytes.length) bad();
+    let o = 12;
+    let seenImageChunk = false;
+    while (o + 8 <= riffSize + 8) {
+      const type = String.fromCharCode(bytes[o] ?? 0, bytes[o + 1] ?? 0, bytes[o + 2] ?? 0, bytes[o + 3] ?? 0);
+      const size =
+        (bytes[o + 4] ?? 0) | ((bytes[o + 5] ?? 0) << 8) | ((bytes[o + 6] ?? 0) << 16) | ((bytes[o + 7] ?? 0) << 24);
+      if (o + 8 + size > riffSize + 8) bad();
+      if (type === "VP8 " || type === "VP8L" || type === "VP8X" || type === "ANIM") {
+        seenImageChunk = true;
+      }
+      o += 8 + size + (size % 2);
+    }
+    if (!seenImageChunk) bad();
   }
 }
 
-function validateImage(bytes: Uint8Array, declaredMime: string): string {
+async function validateImage(bytes: Uint8Array, declaredMime: string): Promise<string> {
   if (bytes.length === 0) throw new Error("圖片內容是空的，請換一張再試。");
   if (bytes.length > MAX_IMAGE_BYTES) throw new Error("圖片太大（上限 12MB），請縮小後再上傳。");
   const actual = sniffImageMime(bytes);
@@ -541,7 +784,7 @@ function validateImage(bytes: Uint8Array, declaredMime: string): string {
   if (actual !== declaredMime) {
     throw new Error("圖片內容與宣告的格式不一致，請重新上傳原始圖片檔。");
   }
-  validateImageStructure(bytes, actual);
+  await validateImageStructure(bytes, actual);
   const dims = imageDimensions(bytes, actual);
   if (!dims) {
     throw new Error("圖片檔頭損壞或尺寸無法驗證，請換一張完整的圖片再上傳。");
@@ -846,7 +1089,7 @@ export const Actions = {
       await processCleanup(ctx);
       if (!IMAGE_MIME_EXT[args.mimeType]) throw new Error("只支援 JPG、PNG、WebP、GIF 圖片。");
       const bytes = decodeBase64(args.dataBase64);
-      const mime = validateImage(bytes, args.mimeType);
+      const mime = await validateImage(bytes, args.mimeType);
       const ext = IMAGE_MIME_EXT[mime] ?? "bin";
       const project = await loadProject(ctx, args.projectId);
       const db = ctx.db<typeof schema>();
@@ -925,7 +1168,14 @@ export const Actions = {
       }
       let pendingCleanup = 0;
       if (oldKey && oldKey !== key) {
-        if (!(await deleteBlobTracked(ctx, oldKey, "換圖後清理舊圖"))) pendingCleanup++;
+        if (!(await deleteBlobTracked(ctx, oldKey, "換圖後清理舊圖"))) {
+          pendingCleanup++;
+          await db
+            .insert(schema.blobCleanup)
+            .values({ blobKey: `scan:projects/${args.projectId}/`, reason: "換圖後清理舊圖（納入重掃）" })
+            .onConflictDoNothing()
+            .catch(() => undefined);
+        }
       }
       ctx.invalidateQueries();
       return { ok: true, imageUrl: await blobUrl(ctx, key), pendingCleanup };
@@ -1000,7 +1250,14 @@ export const Actions = {
       }
       let pendingCleanup = 0;
       if (oldKey) {
-        if (!(await deleteBlobTracked(ctx, oldKey, "移除圖片後清理"))) pendingCleanup++;
+        if (!(await deleteBlobTracked(ctx, oldKey, "移除圖片後清理"))) {
+          pendingCleanup++;
+          await db
+            .insert(schema.blobCleanup)
+            .values({ blobKey: `scan:projects/${args.projectId}/`, reason: "移除圖片後清理（納入重掃）" })
+            .onConflictDoNothing()
+            .catch(() => undefined);
+        }
       }
       ctx.invalidateQueries();
       return { ok: true, pendingCleanup };

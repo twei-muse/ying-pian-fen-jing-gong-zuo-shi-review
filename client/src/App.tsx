@@ -1256,13 +1256,24 @@ function ProjectSettingsForm({
     onSuccess: (r) => {
       setDirty(false);
       setBaseVersion(r.version);
-      // server 會 trim 標題/風格/比例，比對值先 trim 一致，避免誤判衝突。
-      baseServerKeyRef.current = JSON.stringify({
+      // server 會 trim 標題/風格/比例：form 立即 trim 顯示，比對值同步；
+      // duration 正規化（15 與 15.0 相同）避免誤判衝突。
+      const normalized = {
         ...form,
         title: form.title.trim(),
         style: form.style.trim(),
         aspectRatio: form.aspectRatio.trim(),
-      });
+        titleCard: form.titleCard.trim(),
+        storyStart: form.storyStart.trim(),
+        storyTurn: form.storyTurn.trim(),
+        storyEnd: form.storyEnd.trim(),
+        endingProps: form.endingProps.trim(),
+        invariants: form.invariants.trim(),
+        notes: form.notes.trim(),
+        duration: form.duration.trim() ? String(Number(form.duration)) : "",
+      };
+      setForm(normalized);
+      baseServerKeyRef.current = JSON.stringify(normalized);
       setConflict(false);
       onSaved();
       showToast("專案設定已儲存。");

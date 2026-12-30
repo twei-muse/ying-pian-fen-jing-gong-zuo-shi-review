@@ -43,6 +43,17 @@ describe("scanDeleteBlobs", () => {
     expect(store.has("orphan-3")).toBe(true);
   });
 
+  test("輪次上限用完標記掃描未完成", async () => {
+    const store = new Set(["a", "b", "c"]);
+    const result = await scanDeleteBlobs({
+      list: async () => Array.from(store).slice(0, 1),
+      deleteOne: async (key) => store.delete(key),
+      maxRounds: 2,
+    });
+    expect(result.deleted).toBe(2);
+    expect(result.scanIncomplete).toBe(true);
+  });
+
   test("list 失敗回報 scanFailed 不拋錯", async () => {
     const result = await scanDeleteBlobs({
       list: async () => {

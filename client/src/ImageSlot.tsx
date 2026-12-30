@@ -47,6 +47,35 @@ export async function processImageFile(file: File): Promise<ProcessedImage> {
     throw new Error("讀不到這張圖片（內容可能損壞或格式不符），請換 JPG 或 PNG 再試。");
   }
   const { width, height } = bitmap;
+  if (width !== headerDims.w || height !== headerDims.h) {
+    bitmap.close();
+    throw new Error("圖片檔頭尺寸與實際解碼尺寸不一致，請換一張完整的圖片再上傳。");
+  }
+  if (file.type === "image/gif") {
+    // 驗全部幀：後續幀損壞也拒絕（瀏覽器支援 ImageDecoder 時）。
+    const Decoder = (window as unknown as { ImageDecoder?: unknown }).ImageDecoder as
+      | (new (init: { data: ArrayBuffer; type: string }) => {
+          tracks: { ready: Promise<void>; selectedTrack: { frameCount: number } | null };
+          decode: (opts: { frameIndex: number }) => Promise<unknown>;
+          close: () => void;
+        })
+      | undefined;
+    if (Decoder) {
+      const decoder = new Decoder({ data: await file.arrayBuffer(), type: "image/gif" });
+      try {
+        await decoder.tracks.ready;
+        const frameCount = decoder.tracks.selectedTrack?.frameCount ?? 1;
+        for (let i = 0; i < frameCount; i++) {
+          await decoder.decode({ frameIndex: i });
+        }
+      } catch {
+        bitmap.close();
+        throw new Error("GIF 有損壞的影格，請換一張完整的 GIF 再上傳。");
+      } finally {
+        decoder.close();
+      }
+    }
+  }
   if (width > MAX_EDGE || height > MAX_EDGE || width * height > MAX_PIXELS) {
     bitmap.close();
     throw new Error(
