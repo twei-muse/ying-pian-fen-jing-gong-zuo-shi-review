@@ -345,7 +345,15 @@ async function scanProjectPrefix(ctx: Ctx, prefix: string) {
   let failed = 0;
   let scanFailed = false;
   let scanIncomplete = false;
-  for (const part of partitions) {
+  // 成本控制（W-SB8-01）：先根 list 一次，只掃有列出 key 的分區；
+  // 根 list 達 50 筆可能被分頁截斷時才全分區掃描。無待清理時
+  // processCleanup 本就因 blob_cleanup 無列而略過。
+  const rootListed = await ctx.blobs.list(prefix).catch(() => null);
+  const activePartitions =
+    rootListed === null || rootListed.length >= 50
+      ? partitions
+      : partitions.filter((part) => rootListed.some((item) => item.key.startsWith(part)));
+  for (const part of activePartitions) {
     const scan = await scanDeleteBlobs({
       list: async () => (await ctx.blobs.list(part)).map((item) => item.key),
       deleteOne: (key) => guardedDelete(ctx, key, prefix),
@@ -892,7 +900,11 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
         const minCodeSize = bytes[o] ?? 0;
         o++;
         // 先擋大幀與總量上限，再收集 sub-blocks 做 LZW 驗證（W-SB6-04）。
-        if (imgW > MAX_IMAGE_EDGE || imgH > MAX_IMAGE_EDGE || imgW * imgH > MAX_IMAGE_PIXELS) bad();
+        if (imgW > MAX_IMAGE_EDGE || imgH > MAX_IMAGE_EDGE || imgW * imgH > MAX_IMAGE_PIXELS) {
+          throw new Error(
+            `GIF 單幀超過上限：長邊 ${MAX_IMAGE_EDGE}px、像素 ${MAX_IMAGE_PIXELS.toLocaleString()}（目前 ${imgW}×${imgH}），請縮小尺寸再上傳。`,
+          );
+        }
         totalPixels += imgW * imgH;
         if (images >= 200) {
           throw new Error(`GIF 幀數超過上限 200 幀（目前至少 ${images + 1} 幀），請減少幀數再上傳。`);

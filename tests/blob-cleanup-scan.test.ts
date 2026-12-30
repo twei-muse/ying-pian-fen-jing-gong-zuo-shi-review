@@ -209,3 +209,15 @@ describe("W-SB7-01 舊命名孤兒", () => {
     expect(store.has("projects/1/shot-3-live.png")).toBe(true);
   });
 });
+
+describe("W-SB8 根掃描推進", () => {
+  test("專案刪除後 shot id>9 孤兒根掃描逐批刪除推進", async () => {
+    const store = new Set(["projects/9/shot-15-a.png", "projects/9/shot-16-b.png", "projects/9/shot-17-c.png"]);
+    const scan = await scanDeleteBlobs({
+      list: async () => [...store].sort().slice(0, 2),
+      deleteOne: async (key) => { store.delete(key); return true; },
+    });
+    expect(store.size).toBe(0);
+    expect(scan.scanIncomplete).toBe(false);
+  });
+});
