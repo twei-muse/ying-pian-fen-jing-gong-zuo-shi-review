@@ -147,27 +147,34 @@ function shotFilled(shot: ShotRow): boolean {
   return shot.dialogueSpeaker.trim().length > 0 && shot.dialogueText.trim().length > 0;
 }
 
+/** 與前端 JS trim 一致的空白集合（含全形空白 U+3000 等）。 */
+const TRIM_CHARS =
+  "' ' || char(9) || char(10) || char(11) || char(12) || char(13) || char(160) || char(5760) || char(8192) || char(8193) || char(8194) || char(8195) || char(8196) || char(8197) || char(8198) || char(8199) || char(8200) || char(8201) || char(8202) || char(8232) || char(8233) || char(8239) || char(8287) || char(12288) || char(65279)";
+function trimSql(col: string): string {
+  return `trim(${col}, ${TRIM_CHARS})`;
+}
+
 /** 與 shotFilled 相同標準的 SQL 聚合，列表不載入全部 shots。 */
-const filledCountSql = sql<number>`(
+const filledCountSql = sql.raw(`(
   SELECT COUNT(*) FROM shots s
   WHERE s.project_id = projects.id
-    AND trim(s.time_range) <> '' AND trim(s.composition) <> ''
-    AND trim(s.camera) <> '' AND trim(s.action) <> ''
-    AND trim(s.continuity) <> '' AND trim(s.speed) <> ''
-    AND trim(s.invariants) <> ''
+    AND ${trimSql("s.time_range")} <> '' AND ${trimSql("s.composition")} <> ''
+    AND ${trimSql("s.camera")} <> '' AND ${trimSql("s.action")} <> ''
+    AND ${trimSql("s.continuity")} <> '' AND ${trimSql("s.speed")} <> ''
+    AND ${trimSql("s.invariants")} <> ''
     AND (
-      (s.dialogue_type = '無台詞' AND trim(s.silent_actors) <> '')
-      OR (s.dialogue_type <> '無台詞' AND trim(s.dialogue_speaker) <> '' AND trim(s.dialogue_text) <> '')
+      (s.dialogue_type = '無台詞' AND ${trimSql("s.silent_actors")} <> '')
+      OR (s.dialogue_type <> '無台詞' AND ${trimSql("s.dialogue_speaker")} <> '' AND ${trimSql("s.dialogue_text")} <> '')
     )
-)`;
+)`) as ReturnType<typeof sql<number>>;
 
 /* ---------------- 權限 ---------------- */
 
 function canWrite(ctx: Ctx): boolean {
   const viewer = ctx.viewer;
-  // 無 viewer 是內部呼叫（owner 的 agent、post-submit、task callback）；
-  // 分享者一律帶 viewer（peer/cloudflare），唯讀角色會在下面被擋。
-  if (!viewer) return true;
+  // 無 viewer 一律拒絕寫入（與 line 貼圖工作室一致）；
+  // owner 在頁面上操作必帶 viewer，不受影響。
+  if (!viewer) return false;
   if (viewer.isOwner) return true;
   if (viewer.source === "peer") return viewer.role === "edit";
   if (viewer.source === "local") return viewer.onBehalfOf?.role === "edit";
@@ -219,6 +226,24 @@ async function runBatch(ctx: Ctx, statements: BatchItem<"sqlite">[]): Promise<vo
   if (first) await db.batch([first, ...rest]);
 }
 
+/** 修復格數不足的既有專案：缺哪一格補哪一格到 9 格（不動既有內容）。 */
+async function repairShots(ctx: Ctx, projectId?: number): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const now = Date.now();
+  const statements: BatchItem<"sqlite">[] = Array.from({ length: 9 }, (_, i) =>
+    db.run(sql`
+      INSERT INTO shots (project_id, position, shot_label, version, updated_at)
+      SELECT p.id, ${i + 1}, ${`鏡${i + 1}`}, 1, ${now}
+      FROM projects p
+      WHERE (${projectId ?? null} IS NULL OR p.id = ${projectId ?? null})
+        AND NOT EXISTS (
+          SELECT 1 FROM shots s WHERE s.project_id = p.id AND s.position = ${i + 1}
+        )
+    `),
+  );
+  await runBatch(ctx, statements);
+}
+
 /** 刪 blob，失敗寫入待清理清單；回傳是否已清掉。 */
 async function deleteBlobTracked(ctx: Ctx, key: string, reason: string): Promise<boolean> {
   try {
@@ -226,11 +251,14 @@ async function deleteBlobTracked(ctx: Ctx, key: string, reason: string): Promise
     return true;
   } catch {
     const db = ctx.db<typeof schema>();
-    await db
-      .insert(schema.blobCleanup)
-      .values({ blobKey: key, reason })
-      .onConflictDoNothing()
-      .catch(() => undefined);
+    try {
+      await db
+        .insert(schema.blobCleanup)
+        .values({ blobKey: key, reason })
+        .onConflictDoNothing();
+    } catch {
+      throw new Error(`圖片檔案清理失敗且無法記錄待清理（${key}），請稍後再試或聯絡管理者。`);
+    }
     return false;
   }
 }
@@ -454,6 +482,9 @@ function validateImage(bytes: Uint8Array, declaredMime: string): string {
     throw new Error("圖片內容與宣告的格式不一致，請重新上傳原始圖片檔。");
   }
   const dims = imageDimensions(bytes, actual);
+  if (!dims) {
+    throw new Error("圖片檔頭損壞或尺寸無法驗證，請換一張完整的圖片再上傳。");
+  }
   if (dims) {
     if (dims.w <= 0 || dims.h <= 0) throw new Error("圖片尺寸讀取失敗，請換一張再試。");
     if (dims.w > MAX_IMAGE_EDGE || dims.h > MAX_IMAGE_EDGE || dims.w * dims.h > MAX_IMAGE_PIXELS) {
@@ -476,6 +507,7 @@ export const Actions = {
       // 種子是寫入：只有 owner/edit 或內部呼叫觸發，唯讀分享者不寫入。
       if (canWrite(ctx)) {
         await ensureExample(ctx);
+        await repairShots(ctx);
         await processCleanup(ctx);
       }
       const db = ctx.db<typeof schema>();
@@ -519,6 +551,7 @@ export const Actions = {
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({ project: projectDetailSchema, shots: z.array(shotSchema) }),
     async handler(ctx, args) {
+      if (canWrite(ctx)) await repairShots(ctx, args.id);
       const db = ctx.db<typeof schema>();
       const row = await loadProject(ctx, args.id);
       const shotRows = await db
@@ -664,8 +697,18 @@ export const Actions = {
         db.delete(schema.shots).where(eq(schema.shots.projectId, args.id)),
         db.delete(schema.projects).where(eq(schema.projects.id, args.id)),
       ]);
+      // 刪列後再掃描該專案的 blob：同時上傳在讀 keys 後、刪列前完成切換的
+      // 新圖也會被掃到清理，不留未追蹤孤兒。掃描失敗則把已知 keys 排入待清理並報錯。
+      const allKeys = new Set(keys);
+      try {
+        const listed = await ctx.blobs.list(`projects/${args.id}/`);
+        for (const item of listed) allKeys.add(item.key);
+      } catch {
+        for (const key of keys) await deleteBlobTracked(ctx, key, "刪除專案後清理圖片（掃描失敗）");
+        throw new Error("專案已刪除，但圖片清單掃描失敗；已知圖片已排入待清理，之後會自動重試。");
+      }
       let failed = 0;
-      for (const key of keys) {
+      for (const key of allKeys) {
         if (!(await deleteBlobTracked(ctx, key, "刪除專案後清理圖片"))) failed++;
       }
       ctx.invalidateQueries();
@@ -776,25 +819,28 @@ export const Actions = {
             .returning();
           updatedCount = updated.length;
         } else if (shot) {
-          const updated = await db
-            .update(schema.shots)
-            .set({ imageKey: key, version: shot.version + 1, updatedAt: new Date() })
-            .where(
-              and(
-                eq(schema.shots.id, shot.id),
-                eq(schema.shots.version, shot.version),
-                oldKey == null ? isNull(schema.shots.imageKey) : eq(schema.shots.imageKey, oldKey),
-              ),
-            )
-            .returning();
-          updatedCount = updated.length;
-          if (updatedCount > 0) {
-            await db
-              .update(schema.projects)
-              .set({ updatedAt: new Date() })
-              .where(eq(schema.projects.id, args.projectId))
-              .catch(() => undefined);
-          }
+          // 交易內：條件更新該格圖片＋（成功時才）更新專案 updated_at，
+          // 列表排序即時且失敗整批回滾，不吞錯誤。
+          const now = Date.now();
+          const results = await db.batch([
+            db
+              .update(schema.shots)
+              .set({ imageKey: key, version: shot.version + 1, updatedAt: new Date(now) })
+              .where(
+                and(
+                  eq(schema.shots.id, shot.id),
+                  eq(schema.shots.version, shot.version),
+                  oldKey == null ? isNull(schema.shots.imageKey) : eq(schema.shots.imageKey, oldKey),
+                ),
+              )
+              .returning(),
+            db.run(sql`
+              UPDATE projects SET updated_at = ${now}
+              WHERE id = ${args.projectId}
+                AND EXISTS (SELECT 1 FROM shots WHERE id = ${shot.id} AND version = ${shot.version + 1} AND image_key = ${key})
+            `),
+          ]);
+          updatedCount = (results[0] as unknown[]).length;
         }
       } catch (e) {
         await deleteBlobTracked(ctx, key, "上傳寫入失敗後清理新圖");
@@ -855,25 +901,26 @@ export const Actions = {
           throw new Error("找不到這一格分鏡，可能已被刪除。");
         }
         oldKey = shot.imageKey;
-        const updated = await db
-          .update(schema.shots)
-          .set({ imageKey: null, version: shot.version + 1, updatedAt: new Date() })
-          .where(
-            and(
-              eq(schema.shots.id, shot.id),
-              eq(schema.shots.version, shot.version),
-              oldKey == null ? isNull(schema.shots.imageKey) : eq(schema.shots.imageKey, oldKey),
-            ),
-          )
-          .returning();
-        updatedCount = updated.length;
-        if (updatedCount > 0) {
-          await db
-            .update(schema.projects)
-            .set({ updatedAt: new Date() })
-            .where(eq(schema.projects.id, args.projectId))
-            .catch(() => undefined);
-        }
+        const now = Date.now();
+        const results = await db.batch([
+          db
+            .update(schema.shots)
+            .set({ imageKey: null, version: shot.version + 1, updatedAt: new Date(now) })
+            .where(
+              and(
+                eq(schema.shots.id, shot.id),
+                eq(schema.shots.version, shot.version),
+                oldKey == null ? isNull(schema.shots.imageKey) : eq(schema.shots.imageKey, oldKey),
+              ),
+            )
+            .returning(),
+          db.run(sql`
+            UPDATE projects SET updated_at = ${now}
+            WHERE id = ${args.projectId}
+              AND EXISTS (SELECT 1 FROM shots WHERE id = ${shot.id} AND version = ${shot.version + 1} AND image_key IS NULL)
+          `),
+        ]);
+        updatedCount = (results[0] as unknown[]).length;
       }
       if (updatedCount === 0) {
         throw new Error("圖片剛被其他裝置或分頁更換，這次移除沒有生效，請重新整理後再試。");

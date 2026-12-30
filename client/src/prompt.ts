@@ -16,9 +16,10 @@ export const FIXED_RULES = [
   "發現錯誤先回報，未經確認不要自行修改或重跑。",
 ];
 
-function line(label: string, value: string): string | null {
+/** 每個欄位都輸出，空欄寫（未填），不整段省略。 */
+function line(label: string, value: string): string {
   const v = value.trim();
-  return v ? `${label}：${v}` : null;
+  return `${label}：${v || "（未填）"}`;
 }
 
 export function dialogueSummary(shot: Shot): string {
@@ -43,7 +44,7 @@ export function buildShotPrompt(project: ProjectDetail, shot: Shot): string {
     `台詞：${dialogueSummary(shot)}`,
     line("不說話者", shot.silentActors),
     line("音效／字幕", shot.soundSubtitle),
-  ].filter((p): p is string => p != null);
+  ];
   return parts.join("\n");
 }
 
@@ -51,24 +52,20 @@ export function buildFullPrompt(project: ProjectDetail, shots: Shot[]): string {
   const out: string[] = [];
   out.push(`【影片生成提示詞】${project.title}`);
   out.push("");
-  const basics = [
+  out.push(
     line("風格", project.style),
-    project.durationSec != null ? `總時長：${project.durationSec} 秒` : null,
+    project.durationSec != null ? `總時長：${project.durationSec} 秒` : "總時長：（未填）",
     line("畫面比例", project.aspectRatio),
     line("開頭標題卡", project.titleCard),
-  ].filter((p): p is string => p != null);
-  out.push(...(basics.length ? basics : ["（未填）"]));
+  );
   out.push("");
   out.push("【開始／轉折／落點】");
-  const beats = [
+  out.push(
     line("開始", project.storyStart),
     line("轉折", project.storyTurn),
     line("落點", project.storyEnd),
-    project.endingProps.trim()
-      ? `結尾道具（開頭先放好）：${project.endingProps.trim()}`
-      : null,
-  ].filter((p): p is string => p != null);
-  out.push(...(beats.length ? beats : ["（未填）"]));
+    `結尾道具（開頭先放好）：${project.endingProps.trim() || "（未填）"}`,
+  );
   out.push("");
   out.push("【全片不能變的】");
   out.push(project.invariants.trim() || "（未填）");
@@ -94,8 +91,8 @@ export function buildFullPrompt(project: ProjectDetail, shots: Shot[]): string {
       line("不說話者", shot.silentActors),
       line("音效／字幕", shot.soundSubtitle),
       line("本格提示詞", shot.prompt),
-    ].filter((p): p is string => p != null);
-    out.push(...(fields.length ? fields : ["（未填）"]));
+    ];
+    out.push(...fields);
   }
   out.push("");
   out.push("【台詞表】");
@@ -113,11 +110,9 @@ export function buildFullPrompt(project: ProjectDetail, shots: Shot[]): string {
       );
     }
   }
-  if (project.notes.trim()) {
-    out.push("");
-    out.push("【備註】");
-    out.push(project.notes.trim());
-  }
+  out.push("");
+  out.push("【備註】");
+  out.push(project.notes.trim() || "（未填）");
   out.push("");
   out.push("發現錯誤先回報給我，未經我確認不要自行修改或重跑。");
   return out.join("\n");

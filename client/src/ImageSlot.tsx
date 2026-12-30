@@ -28,6 +28,20 @@ export async function processImageFile(file: File): Promise<ProcessedImage> {
   if (file.size > MAX_FILE_BYTES) {
     throw new Error("圖片檔太大（上限 25MB），請先壓縮或縮小後再上傳。");
   }
+  // 先讀檔頭尺寸再解碼，超大圖不進解碼耗記憶體；檔頭解析不出直接拒絕。
+  const headerDims = await readHeaderDimensions(file);
+  if (!headerDims) {
+    throw new Error("圖片檔頭損壞或尺寸無法驗證，請換一張完整的圖片再上傳。");
+  }
+  if (
+    headerDims.w > MAX_EDGE ||
+    headerDims.h > MAX_EDGE ||
+    headerDims.w * headerDims.h > MAX_PIXELS
+  ) {
+    throw new Error(
+      `圖片像素太大（${headerDims.w}×${headerDims.h}，上限長邊 ${MAX_EDGE}px／共 4000 萬像素），請縮小後再上傳。`,
+    );
+  }
   const bitmap = await createImageBitmap(file).catch(() => null);
   if (!bitmap) {
     throw new Error("讀不到這張圖片（內容可能損壞或格式不符），請換 JPG 或 PNG 再試。");
@@ -74,6 +88,53 @@ export async function processImageFile(file: File): Promise<ProcessedImage> {
     new File([blob], keepAlpha ? "image.png" : "image.jpg", { type: outType }),
   );
   return { dataBase64, mimeType };
+}
+
+/** 只讀檔頭解析寬高（不解碼整張圖）。 */
+async function readHeaderDimensions(file: File): Promise<{ w: number; h: number } | null> {
+  const buf = new Uint8Array(await file.slice(0, 262144).arrayBuffer());
+  const u16le = (o: number) => (buf[o] ?? 0) | ((buf[o + 1] ?? 0) << 8);
+  const u16be = (o: number) => ((buf[o] ?? 0) << 8) | (buf[o + 1] ?? 0);
+  const u32be = (o: number) =>
+    (((buf[o] ?? 0) << 24) | ((buf[o + 1] ?? 0) << 16) | ((buf[o + 2] ?? 0) << 8) | (buf[o + 3] ?? 0)) >>> 0;
+  if (file.type === "image/png" && buf.length >= 24) {
+    return { w: u32be(16), h: u32be(20) };
+  }
+  if (file.type === "image/gif" && buf.length >= 10) {
+    return { w: u16le(6), h: u16le(8) };
+  }
+  if (file.type === "image/webp" && buf.length >= 30) {
+    const kind = String.fromCharCode(buf[12] ?? 0, buf[13] ?? 0, buf[14] ?? 0, buf[15] ?? 0);
+    if (kind === "VP8X") {
+      return {
+        w: 1 + ((buf[24] ?? 0) | ((buf[25] ?? 0) << 8) | ((buf[26] ?? 0) << 16)),
+        h: 1 + ((buf[27] ?? 0) | ((buf[28] ?? 0) << 8) | ((buf[29] ?? 0) << 16)),
+      };
+    }
+    if (kind === "VP8L" && buf.length >= 25) {
+      const bits = (buf[21] ?? 0) | ((buf[22] ?? 0) << 8) | ((buf[23] ?? 0) << 16) | ((buf[24] ?? 0) << 24);
+      return { w: 1 + (bits & 0x3fff), h: 1 + ((bits >> 14) & 0x3fff) };
+    }
+    if (kind === "VP8 ") {
+      return { w: u16le(26) & 0x3fff, h: u16le(28) & 0x3fff };
+    }
+    return null;
+  }
+  if (file.type === "image/jpeg") {
+    let o = 2;
+    while (o + 9 < buf.length) {
+      if (buf[o] !== 0xff) return null;
+      const marker = buf[o + 1] ?? 0;
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { h: u16be(o + 5), w: u16be(o + 7) };
+      }
+      const len = u16be(o + 2);
+      if (len < 2) return null;
+      o += 2 + len;
+    }
+    return null;
+  }
+  return null;
 }
 
 interface ImageSlotProps {

@@ -85,7 +85,7 @@ export function App() {
   });
   const viewer = useSpaceViewer();
   // 寫入只允許 owner/edit（server 也會檢查）；view/use 分享者唯讀。
-  const readOnly = viewer != null && !viewer.you.owner && viewer.you.role !== "edit";
+  const readOnly = viewer == null || (!viewer.you.owner && viewer.you.role !== "edit");
   const [toast, setToast] = useState<Toast | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1042,6 +1042,7 @@ function TextField({
   placeholder,
   maxLength,
   hint,
+  disabled,
 }: {
   id: string;
   label: string;
@@ -1050,6 +1051,7 @@ function TextField({
   placeholder?: string;
   maxLength?: number;
   hint?: string;
+  disabled?: boolean;
 }) {
   return (
     <div>
@@ -1062,7 +1064,8 @@ function TextField({
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
         maxLength={maxLength}
-        className={inputClass}
+        disabled={disabled}
+        className={`${inputClass} disabled:opacity-50`}
       />
       {hint && <p className="mt-1 text-xs text-[var(--dim)]">{hint}</p>}
     </div>
@@ -1190,18 +1193,23 @@ function ProjectSettingsForm({
   const [titleError, setTitleError] = useState("");
   const [baseVersion, setBaseVersion] = useState(project.version);
   const [conflict, setConflict] = useState(false);
+  const baseServerKeyRef = useRef(JSON.stringify(projectToForm(project)));
 
-  // 未編輯時跟著伺服器資料走（例如其他裝置改了）；編輯中不覆蓋使用者輸入，
-  // baseVersion 停在開始編輯時的版本，存檔時由 server 做衝突檢查。
+  // 未編輯時跟著伺服器資料走。編輯中若只有 version 變、欄位與開始編輯時
+  // 相同（例如自己上傳/移除圖片遞增 version），同步 baseVersion 不誤判衝突；
+  // 欄位真的被其他裝置改了才保留舊 baseVersion，存檔時由 server 擋下。
   const serverForm = projectToForm(project);
   const serverKey = JSON.stringify(serverForm);
   useEffect(() => {
     if (!dirty) {
       setForm(JSON.parse(serverKey) as ProjectForm);
       setBaseVersion(project.version);
+      baseServerKeyRef.current = serverKey;
+    } else if (serverKey === baseServerKeyRef.current) {
+      setBaseVersion(project.version);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serverKey, dirty]);
+  }, [serverKey, dirty, project.version]);
 
   useEffect(() => {
     onFormChange(form, dirty);
@@ -1234,6 +1242,7 @@ function ProjectSettingsForm({
     onSuccess: (r) => {
       setDirty(false);
       setBaseVersion(r.version);
+      baseServerKeyRef.current = JSON.stringify(form);
       setConflict(false);
       onSaved();
       showToast("專案設定已儲存。");
@@ -1277,6 +1286,7 @@ function ProjectSettingsForm({
               setForm(projectToForm(project));
               setDirty(false);
               setBaseVersion(project.version);
+              baseServerKeyRef.current = JSON.stringify(projectToForm(project));
               setConflict(false);
               onSaved();
             }}
@@ -1512,14 +1522,19 @@ function ShotEditor({
   const [conflict, setConflict] = useState(false);
   const [dialogueError, setDialogueError] = useState("");
   const [clearedNote, setClearedNote] = useState(false);
+  const baseServerKeyRef = useRef(JSON.stringify(shotToForm(shot)));
   const serverKey = JSON.stringify(shotToForm(shot));
   useEffect(() => {
     if (!dirty) {
       setForm(JSON.parse(serverKey) as ShotForm);
       setBaseVersion(shot.version);
+      baseServerKeyRef.current = serverKey;
+    } else if (serverKey === baseServerKeyRef.current) {
+      // 只有 version 變（自己上傳/移除本格圖）：同步版本，不誤判衝突。
+      setBaseVersion(shot.version);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serverKey, dirty]);
+  }, [serverKey, dirty, shot.version]);
 
   useEffect(() => {
     onFormChange(form, dirty);
@@ -1536,6 +1551,7 @@ function ShotEditor({
     onSuccess: (r) => {
       setDirty(false);
       setBaseVersion(r.version);
+      baseServerKeyRef.current = JSON.stringify(form);
       setConflict(false);
       onSaved();
       showToast(`第 ${shot.position} 格已儲存。`);
@@ -1626,6 +1642,7 @@ function ShotEditor({
                   setForm(shotToForm(shot));
                   setDirty(false);
                   setBaseVersion(shot.version);
+                  baseServerKeyRef.current = JSON.stringify(shotToForm(shot));
                   setConflict(false);
                   onSaved();
                 }}
@@ -1755,16 +1772,18 @@ function ShotEditor({
                 label="說話者"
                 value={form.dialogueSpeaker}
                 onChange={(v) => set("dialogueSpeaker", v)}
-                placeholder="誰說話"
+                placeholder={form.dialogueType === "無台詞" ? "無台詞時不用填" : "誰說話"}
                 maxLength={100}
+                disabled={form.dialogueType === "無台詞"}
               />
               <TextField
                 id={`${prefix}-dialogue-text`}
                 label="台詞內容"
                 value={form.dialogueText}
                 onChange={(v) => set("dialogueText", v)}
-                placeholder="說什麼"
+                placeholder={form.dialogueType === "無台詞" ? "無台詞時不用填" : "說什麼"}
                 maxLength={1000}
+                disabled={form.dialogueType === "無台詞"}
               />
             </div>
             <p className="mt-2 text-xs text-[var(--dim)] [overflow-wrap:anywhere]">
