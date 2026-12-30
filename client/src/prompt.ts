@@ -57,7 +57,7 @@ export function buildFullPrompt(project: ProjectDetail, shots: Shot[]): string {
     line("畫面比例", project.aspectRatio),
     line("開頭標題卡", project.titleCard),
   ].filter((p): p is string => p != null);
-  out.push(...basics);
+  out.push(...(basics.length ? basics : ["（未填）"]));
   out.push("");
   out.push("【開始／轉折／落點】");
   const beats = [

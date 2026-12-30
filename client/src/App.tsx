@@ -6,7 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { SafeAreaTopScrim, useSpaceViewer } from "@hatch/space-sdk/client";
 import {
   ArrowLeft,
   Check,
@@ -83,6 +83,9 @@ export function App() {
   const [view, setView] = useState<{ name: "list" } | { name: "detail"; id: number }>({
     name: "list",
   });
+  const viewer = useSpaceViewer();
+  // 寫入只允許 owner/edit（server 也會檢查）；view/use 分享者唯讀。
+  const readOnly = viewer != null && !viewer.you.owner && viewer.you.role !== "edit";
   const [toast, setToast] = useState<Toast | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -99,6 +102,7 @@ export function App() {
         <ProjectList
           onOpen={(id) => setView({ name: "detail", id })}
           showToast={showToast}
+          readOnly={readOnly}
         />
       ) : (
         <ProjectDetailView
@@ -106,6 +110,7 @@ export function App() {
           projectId={view.id}
           onBack={() => setView({ name: "list" })}
           showToast={showToast}
+          readOnly={readOnly}
         />
       )}
       {toast && (
@@ -129,9 +134,11 @@ export function App() {
 function ProjectList({
   onOpen,
   showToast,
+  readOnly,
 }: {
   onOpen: (id: number) => void;
   showToast: (text: string, tone?: "ok" | "error") => void;
+  readOnly: boolean;
 }) {
   const [filter, setFilter] = useState<Status | "全部">("全部");
   const [createOpen, setCreateOpen] = useState(false);
@@ -153,6 +160,7 @@ function ProjectList({
             先用 3×3 九宮格確認構圖、表情、動作，再複製提示詞生成影片。
           </p>
         </div>
+        {!readOnly && (
         <button
           type="button"
           onClick={() => setCreateOpen(true)}
@@ -161,6 +169,7 @@ function ProjectList({
           <Plus className="h-5 w-5" aria-hidden />
           新增專案
         </button>
+        )}
       </div>
 
       <div className="mt-5 flex flex-wrap gap-2" role="group" aria-label="依狀態篩選">
@@ -203,7 +212,9 @@ function ProjectList({
           <Clapperboard className="mx-auto h-10 w-10" aria-hidden />
           <p className="mt-3">
             {all.length === 0
-              ? "還沒有專案，按「新增專案」開始第一支影片的分鏡。"
+              ? readOnly
+                ? "還沒有專案。"
+                : "還沒有專案，按「新增專案」開始第一支影片的分鏡。"
               : `沒有「${filter}」狀態的專案。`}
           </p>
         </div>
@@ -266,14 +277,14 @@ function ProjectCard({
       )}
       <div className="p-4">
         <div className="flex items-start justify-between gap-2">
-          <span className="font-serif text-lg font-bold leading-snug">{project.title}</span>
+          <span className="min-w-0 font-serif text-lg font-bold leading-snug [overflow-wrap:anywhere]">{project.title}</span>
           <span
             className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-bold ${STATUS_STYLE[project.status]}`}
           >
             {project.status}
           </span>
         </div>
-        <p className="mt-1.5 text-sm text-[var(--dim)]">
+        <p className="mt-1.5 text-sm text-[var(--dim)] [overflow-wrap:anywhere]">
           {[
             project.style || "未填風格",
             project.durationSec != null ? `${project.durationSec} 秒` : null,
@@ -381,7 +392,7 @@ function CreateProjectDialog({
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       onCreated(id);
     },
-    onError: () => showToast("新增專案失敗，請再試一次。", "error"),
+    onError: (e) => showToast(e instanceof Error ? e.message : "新增專案失敗，請再試一次。", "error"),
   });
 
   const submit = (e: FormEvent) => {
@@ -515,10 +526,12 @@ function ProjectDetailView({
   projectId,
   onBack,
   showToast,
+  readOnly,
 }: {
   projectId: number;
   onBack: () => void;
   showToast: (text: string, tone?: "ok" | "error") => void;
+  readOnly: boolean;
 }) {
   const queryClient = useQueryClient();
   const detail = useQuery({
@@ -529,6 +542,14 @@ function ProjectDetailView({
   const [previewOpen, setPreviewOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const shotRefs = useRef(new Map<number, HTMLDivElement>());
+  // 表單即時內容（含未儲存變更），整份提示詞以此組裝，不會複製到舊版。
+  const [projectFormState, setProjectFormState] = useState<{
+    form: ProjectForm;
+    dirty: boolean;
+  } | null>(null);
+  const [shotFormStates, setShotFormStates] = useState<
+    Record<number, { form: ShotForm; dirty: boolean }>
+  >({});
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
@@ -548,9 +569,13 @@ function ProjectDetailView({
         dataBase64: args.image.dataBase64,
         mimeType: args.image.mimeType,
       }),
-    onSuccess: () => {
+    onSuccess: (r) => {
       invalidate();
-      showToast("圖片已上傳並保存。");
+      showToast(
+        r.pendingCleanup > 0
+          ? "圖片已上傳；舊圖暫時刪不掉，已排入待清理，之後會自動重試。"
+          : "圖片已上傳並保存。",
+      );
     },
     onError: (e) =>
       showToast(e instanceof Error ? e.message : "圖片上傳失敗，請再試一次。", "error"),
@@ -559,21 +584,31 @@ function ProjectDetailView({
   const removeImage = useMutation({
     mutationFn: (args: { target: "grid" | "keyframe" | "shot"; shotId: number | null }) =>
       api.removeImage({ target: args.target, projectId, shotId: args.shotId }),
-    onSuccess: () => {
+    onSuccess: (r) => {
       invalidate();
-      showToast("圖片已移除。");
+      showToast(
+        r.pendingCleanup > 0
+          ? "圖片已移除；檔案暫時刪不掉，已排入待清理，之後會自動重試。"
+          : "圖片已移除。",
+      );
     },
-    onError: () => showToast("移除圖片失敗，請再試一次。", "error"),
+    onError: (e) =>
+      showToast(e instanceof Error ? e.message : "移除圖片失敗，請再試一次。", "error"),
   });
 
   const deleteProject = useMutation({
     mutationFn: () => api.deleteProject({ id: projectId }),
-    onSuccess: () => {
+    onSuccess: (r) => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
-      showToast("專案已刪除。");
+      showToast(
+        r.pendingCleanup > 0
+          ? "專案已刪除；部分圖片暫時刪不掉，已排入待清理，之後會自動重試。"
+          : "專案已刪除。",
+      );
       onBack();
     },
-    onError: () => showToast("刪除專案失敗，請再試一次。", "error"),
+    onError: (e) =>
+      showToast(e instanceof Error ? e.message : "刪除專案失敗，請再試一次。", "error"),
   });
 
   if (detail.isPending) {
@@ -601,12 +636,42 @@ function ProjectDetailView({
   }
 
   const { project, shots } = detail.data;
-  const fullPrompt = buildFullPrompt(project, shots);
+  const mergedProject: ProjectDetail = projectFormState
+    ? {
+        ...project,
+        title: projectFormState.form.title,
+        style: projectFormState.form.style,
+        durationSec: projectFormState.form.duration.trim()
+          ? Number(projectFormState.form.duration) || null
+          : null,
+        aspectRatio: projectFormState.form.aspectRatio,
+        status: projectFormState.form.status,
+        titleCard: projectFormState.form.titleCard,
+        storyStart: projectFormState.form.storyStart,
+        storyTurn: projectFormState.form.storyTurn,
+        storyEnd: projectFormState.form.storyEnd,
+        endingProps: projectFormState.form.endingProps,
+        invariants: projectFormState.form.invariants,
+        notes: projectFormState.form.notes,
+      }
+    : project;
+  const mergedShots: Shot[] = shots.map((shot) => {
+    const state = shotFormStates[shot.id];
+    return state ? { ...shot, ...state.form } : shot;
+  });
+  const anyDirty =
+    (projectFormState?.dirty ?? false) ||
+    Object.values(shotFormStates).some((state) => state.dirty);
+  const fullPrompt = buildFullPrompt(mergedProject, mergedShots);
 
   const copyFull = async () => {
     const ok = await copyText(fullPrompt);
     showToast(
-      ok ? "整份生成提示詞已複製，貼給 AI 就可以生成。" : "複製被瀏覽器擋住了，請開「預覽提示詞」手動全選複製。",
+      ok
+        ? anyDirty
+          ? "整份提示詞已複製（包含未儲存的編輯內容）；記得按儲存保留修改。"
+          : "整份生成提示詞已複製，貼給 AI 就可以生成。"
+        : "複製被瀏覽器擋住了，請開「預覽提示詞」手動全選複製。",
       ok ? "ok" : "error",
     );
   };
@@ -631,7 +696,7 @@ function ProjectDetailView({
           專案列表
         </button>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <h1 className="font-serif text-2xl font-black leading-tight">{project.title}</h1>
+          <h1 className="min-w-0 font-serif text-2xl font-black leading-tight [overflow-wrap:anywhere]">{project.title}</h1>
           <span
             className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${STATUS_STYLE[project.status]}`}
           >
@@ -643,7 +708,7 @@ function ProjectDetailView({
             </span>
           )}
         </div>
-        <p className="mt-1 text-sm text-[var(--dim)]">
+        <p className="mt-1 text-sm text-[var(--dim)] [overflow-wrap:anywhere]">
           {[
             project.style || "未填風格",
             project.durationSec != null ? `總時長 ${project.durationSec} 秒` : null,
@@ -670,6 +735,11 @@ function ProjectDetailView({
             <Eye className="h-5 w-5" aria-hidden />
             預覽提示詞
           </button>
+          {anyDirty && (
+            <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-sm font-bold text-[var(--accent)]">
+              有未儲存變更（複製會用目前表單內容）
+            </span>
+          )}
         </div>
       </div>
 
@@ -689,7 +759,13 @@ function ProjectDetailView({
         </ol>
       </section>
 
-      <ProjectSettingsForm project={project} onSaved={invalidate} showToast={showToast} />
+      <ProjectSettingsForm
+        project={project}
+        onSaved={invalidate}
+        showToast={showToast}
+        readOnly={readOnly}
+        onFormChange={(form, dirty) => setProjectFormState({ form, dirty })}
+      />
 
       {/* 圖片 */}
       <section aria-label="專案圖片" className="mt-8">
@@ -703,6 +779,7 @@ function ProjectDetailView({
             uploading={upload.isPending}
             onUpload={(image) => upload.mutate({ target: "grid", shotId: null, image })}
             onRemove={() => removeImage.mutate({ target: "grid", shotId: null })}
+            readOnly={readOnly}
           />
           <ImageSlot
             title="乾淨關鍵畫面"
@@ -712,6 +789,7 @@ function ProjectDetailView({
             uploading={upload.isPending}
             onUpload={(image) => upload.mutate({ target: "keyframe", shotId: null, image })}
             onRemove={() => removeImage.mutate({ target: "keyframe", shotId: null })}
+            readOnly={readOnly}
           />
         </div>
       </section>
@@ -720,7 +798,9 @@ function ProjectDetailView({
       <section aria-label="3×3 九宮格總覽" className="mt-8">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-serif text-xl font-bold">3×3 九宮格分鏡</h2>
-          <span className="text-sm text-[var(--dim)]">點任一格跳到該格編輯</span>
+          <span className="text-sm text-[var(--dim)]">
+            點任一格跳到該格編輯；「已填」＝時間段、構圖、運鏡、動作、接續、速度、不能變的與台詞都齊全
+          </span>
         </div>
         <div className="mt-3 grid grid-cols-3 gap-2">
           {shots.map((shot) => (
@@ -747,7 +827,7 @@ function ProjectDetailView({
                   shot.imageUrl ? "bg-black/60 text-white" : ""
                 }`}
               >
-                <span className="flex items-center gap-1 font-serif text-sm font-black">
+                <span className="flex min-w-0 items-center gap-1 font-serif text-sm font-black [overflow-wrap:anywhere]">
                   {shot.shotLabel || `鏡${shot.position}`}
                   {shot.filled ? (
                     <Check className="h-3.5 w-3.5 text-[var(--teal)]" aria-hidden />
@@ -756,10 +836,10 @@ function ProjectDetailView({
                   )}
                 </span>
                 {shot.timeRange && (
-                  <span className="block text-xs tabular-nums opacity-80">{shot.timeRange}</span>
+                  <span className="block text-xs tabular-nums opacity-80 [overflow-wrap:anywhere]">{shot.timeRange}</span>
                 )}
                 {!shot.imageUrl && shot.action && (
-                  <span className="mt-0.5 line-clamp-2 block text-xs leading-snug text-[var(--dim)]">
+                  <span className="mt-0.5 line-clamp-2 block text-xs leading-snug text-[var(--dim)] [overflow-wrap:anywhere]">
                     {shot.action}
                   </span>
                 )}
@@ -797,6 +877,10 @@ function ProjectDetailView({
                 upload.mutate({ target: "shot", shotId: shot.id, image })
               }
               onRemoveImage={() => removeImage.mutate({ target: "shot", shotId: shot.id })}
+              readOnly={readOnly}
+              onFormChange={(form, dirty) =>
+                setShotFormStates((prev) => ({ ...prev, [shot.id]: { form, dirty } }))
+              }
             />
           </div>
         ))}
@@ -814,10 +898,10 @@ function ProjectDetailView({
             <span>不說話者</span>
           </div>
           <ul>
-            {shots.map((shot) => (
+            {mergedShots.map((shot) => (
               <li
                 key={shot.id}
-                className="grid gap-1 border-b border-[var(--border)] px-4 py-3 last:border-b-0 md:grid-cols-[64px_130px_80px_1fr_1fr] md:gap-3"
+                className="grid gap-1 border-b border-[var(--border)] px-4 py-3 last:border-b-0 md:grid-cols-[64px_130px_80px_minmax(0,1fr)_minmax(0,1fr)] md:gap-3"
               >
                 <span className="font-serif font-black">
                   格{shot.position}
@@ -827,16 +911,16 @@ function ProjectDetailView({
                       : `${shot.dialogueSpeaker || "（未填說話者）"}・${shot.dialogueType}`}
                   </span>
                 </span>
-                <span className="hidden md:block">
+                <span className="hidden min-w-0 [overflow-wrap:anywhere] md:block">
                   {shot.dialogueType === "無台詞" ? "—" : shot.dialogueSpeaker || "（未填）"}
                 </span>
                 <span className="hidden md:block">{shot.dialogueType}</span>
-                <span>
+                <span className="min-w-0 [overflow-wrap:anywhere]">
                   {shot.dialogueType === "無台詞"
                     ? "無台詞"
                     : shot.dialogueText || "（未填台詞）"}
                 </span>
-                <span className="text-sm text-[var(--dim)] md:text-base md:text-[var(--text)]">
+                <span className="min-w-0 text-sm text-[var(--dim)] [overflow-wrap:anywhere] md:text-base md:text-[var(--text)]">
                   {shot.silentActors || "（未填不說話者）"}
                 </span>
               </li>
@@ -846,6 +930,7 @@ function ProjectDetailView({
       </section>
 
       {/* 刪除 */}
+      {!readOnly && (
       <section aria-label="刪除專案" className="mt-10 rounded-[var(--radius)] border border-[var(--danger)] bg-[var(--danger-soft)] p-4">
         <h2 className="font-serif text-lg font-bold text-[var(--danger)]">刪除專案</h2>
         <p className="mt-1 text-sm">
@@ -860,6 +945,7 @@ function ProjectDetailView({
           刪除這個專案
         </button>
       </section>
+      )}
 
       {/* 底部固定複製列 */}
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--border)] bg-[var(--surface)]/95 pb-safe backdrop-blur">
@@ -888,6 +974,11 @@ function ProjectDetailView({
 
       {previewOpen && (
         <Dialog title="整份生成提示詞預覽" onClose={() => setPreviewOpen(false)}>
+          {anyDirty && (
+            <p className="mb-3 rounded-lg bg-[var(--accent-soft)] px-3 py-2 text-sm font-medium text-[var(--accent)]">
+              包含未儲存的編輯內容；複製會用目前表單版本，記得按儲存保留修改。
+            </p>
+          )}
           <textarea
             readOnly
             aria-label="整份生成提示詞內容"
@@ -1085,21 +1176,37 @@ function ProjectSettingsForm({
   project,
   onSaved,
   showToast,
+  readOnly,
+  onFormChange,
 }: {
   project: ProjectDetail;
   onSaved: () => void;
   showToast: (text: string, tone?: "ok" | "error") => void;
+  readOnly: boolean;
+  onFormChange: (form: ProjectForm, dirty: boolean) => void;
 }) {
   const [form, setForm] = useState<ProjectForm>(() => projectToForm(project));
   const [dirty, setDirty] = useState(false);
   const [titleError, setTitleError] = useState("");
+  const [baseVersion, setBaseVersion] = useState(project.version);
+  const [conflict, setConflict] = useState(false);
 
-  // 未編輯時跟著伺服器資料走（例如其他裝置改了）；編輯中不覆蓋使用者輸入。
+  // 未編輯時跟著伺服器資料走（例如其他裝置改了）；編輯中不覆蓋使用者輸入，
+  // baseVersion 停在開始編輯時的版本，存檔時由 server 做衝突檢查。
   const serverForm = projectToForm(project);
   const serverKey = JSON.stringify(serverForm);
   useEffect(() => {
-    if (!dirty) setForm(JSON.parse(serverKey) as ProjectForm);
+    if (!dirty) {
+      setForm(JSON.parse(serverKey) as ProjectForm);
+      setBaseVersion(project.version);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serverKey, dirty]);
+
+  useEffect(() => {
+    onFormChange(form, dirty);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form, dirty]);
 
   const set = <K extends keyof ProjectForm>(key: K, value: ProjectForm[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
@@ -1110,6 +1217,7 @@ function ProjectSettingsForm({
     mutationFn: () =>
       api.updateProject({
         id: project.id,
+        expectedVersion: baseVersion,
         title: form.title.trim(),
         style: form.style.trim(),
         durationSec: form.duration.trim() ? Number(form.duration) : null,
@@ -1123,13 +1231,18 @@ function ProjectSettingsForm({
         invariants: form.invariants,
         notes: form.notes,
       }),
-    onSuccess: () => {
+    onSuccess: (r) => {
       setDirty(false);
+      setBaseVersion(r.version);
+      setConflict(false);
       onSaved();
       showToast("專案設定已儲存。");
     },
-    onError: (e) =>
-      showToast(e instanceof Error ? e.message : "儲存失敗，請再試一次。", "error"),
+    onError: (e) => {
+      const message = e instanceof Error ? e.message : "儲存失敗，請再試一次。";
+      if (message.includes("已被其他裝置")) setConflict(true);
+      showToast(message, "error");
+    },
   });
 
   const handleSave = () => {
@@ -1154,7 +1267,30 @@ function ProjectSettingsForm({
         <Film className="h-5 w-5 text-[var(--accent)]" aria-hidden />
         專案設定
       </h2>
-      <div className="mt-4 grid gap-4 md:grid-cols-2">
+      {dirty && project.version !== baseVersion && (
+        <div role="alert" className="mt-3 rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
+          <p>其他裝置或分頁已更新這個專案。你目前的編輯還沒存入，直接儲存會被擋下以免覆蓋對方。</p>
+          <button
+            type="button"
+            className="mt-2 rounded-lg border border-[var(--danger)] px-3 py-1.5 font-bold"
+            onClick={() => {
+              setForm(projectToForm(project));
+              setDirty(false);
+              setBaseVersion(project.version);
+              setConflict(false);
+              onSaved();
+            }}
+          >
+            捨棄我的變更，重新載入最新版
+          </button>
+        </div>
+      )}
+      {conflict && project.version === baseVersion && (
+        <p role="alert" className="mt-3 rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
+          儲存時發生版本衝突，請重新整理頁面後再改一次。
+        </p>
+      )}
+      <fieldset disabled={readOnly} className="mt-4 grid gap-4 md:grid-cols-2">
         <div>
           <TextField
             id="p-title"
@@ -1299,8 +1435,10 @@ function ProjectSettingsForm({
             maxLength={3000}
           />
         </div>
-      </div>
-      <SaveBar dirty={dirty} saving={save.isPending} onSave={handleSave} label="儲存專案設定" />
+      </fieldset>
+      {!readOnly && (
+        <SaveBar dirty={dirty} saving={save.isPending} onSave={handleSave} label="儲存專案設定" />
+      )}
     </section>
   );
 }
@@ -1353,6 +1491,8 @@ function ShotEditor({
   uploading,
   onUploadImage,
   onRemoveImage,
+  readOnly,
+  onFormChange,
 }: {
   project: ProjectDetail;
   shot: Shot;
@@ -1363,13 +1503,28 @@ function ShotEditor({
   uploading: boolean;
   onUploadImage: (image: ProcessedImage) => void;
   onRemoveImage: () => void;
+  readOnly: boolean;
+  onFormChange: (form: ShotForm, dirty: boolean) => void;
 }) {
   const [form, setForm] = useState<ShotForm>(() => shotToForm(shot));
   const [dirty, setDirty] = useState(false);
+  const [baseVersion, setBaseVersion] = useState(shot.version);
+  const [conflict, setConflict] = useState(false);
+  const [dialogueError, setDialogueError] = useState("");
+  const [clearedNote, setClearedNote] = useState(false);
   const serverKey = JSON.stringify(shotToForm(shot));
   useEffect(() => {
-    if (!dirty) setForm(JSON.parse(serverKey) as ShotForm);
+    if (!dirty) {
+      setForm(JSON.parse(serverKey) as ShotForm);
+      setBaseVersion(shot.version);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serverKey, dirty]);
+
+  useEffect(() => {
+    onFormChange(form, dirty);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form, dirty]);
 
   const set = <K extends keyof ShotForm>(key: K, value: ShotForm[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
@@ -1377,15 +1532,31 @@ function ShotEditor({
   };
 
   const save = useMutation({
-    mutationFn: () => api.updateShot({ id: shot.id, ...form }),
-    onSuccess: () => {
+    mutationFn: () => api.updateShot({ id: shot.id, expectedVersion: baseVersion, ...form }),
+    onSuccess: (r) => {
       setDirty(false);
+      setBaseVersion(r.version);
+      setConflict(false);
       onSaved();
       showToast(`第 ${shot.position} 格已儲存。`);
     },
-    onError: (e) =>
-      showToast(e instanceof Error ? e.message : "儲存失敗，請再試一次。", "error"),
+    onError: (e) => {
+      const message = e instanceof Error ? e.message : "儲存失敗，請再試一次。";
+      if (message.includes("已被其他裝置")) setConflict(true);
+      showToast(message, "error");
+    },
   });
+
+  const handleSave = () => {
+    if (form.dialogueType !== "無台詞") {
+      if (!form.dialogueSpeaker.trim() || !form.dialogueText.trim()) {
+        setDialogueError("有台詞時，說話者與台詞內容都要填；不想寫台詞請選「無台詞」。");
+        return;
+      }
+    }
+    setDialogueError("");
+    save.mutate();
+  };
 
   const copyShot = async () => {
     const merged: Shot = { ...shot, ...form };
@@ -1414,9 +1585,9 @@ function ShotEditor({
         </span>
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-2">
-            <span className="font-serif font-bold">{form.shotLabel || `鏡${shot.position}`}</span>
+            <span className="min-w-0 font-serif font-bold [overflow-wrap:anywhere]">{form.shotLabel || `鏡${shot.position}`}</span>
             {form.timeRange && (
-              <span className="text-sm tabular-nums text-[var(--dim)]">{form.timeRange}</span>
+              <span className="text-sm tabular-nums text-[var(--dim)] [overflow-wrap:anywhere]">{form.timeRange}</span>
             )}
             <span
               className={`rounded-full px-2 py-0.5 text-xs font-bold ${
@@ -1432,7 +1603,7 @@ function ShotEditor({
             )}
           </span>
           {form.action && (
-            <span className="mt-0.5 line-clamp-1 block text-sm text-[var(--dim)]">
+            <span className="mt-0.5 line-clamp-1 block text-sm text-[var(--dim)] [overflow-wrap:anywhere]">
               {form.action}
             </span>
           )}
@@ -1445,7 +1616,30 @@ function ShotEditor({
 
       {open && (
         <div className="border-t border-[var(--border)] px-4 py-4">
-          <div className="grid gap-4 md:grid-cols-2">
+          {dirty && shot.version !== baseVersion && (
+            <div role="alert" className="mb-4 rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
+              <p>其他裝置或分頁已更新這一格。你目前的編輯還沒存入，直接儲存會被擋下以免覆蓋對方。</p>
+              <button
+                type="button"
+                className="mt-2 rounded-lg border border-[var(--danger)] px-3 py-1.5 font-bold"
+                onClick={() => {
+                  setForm(shotToForm(shot));
+                  setDirty(false);
+                  setBaseVersion(shot.version);
+                  setConflict(false);
+                  onSaved();
+                }}
+              >
+                捨棄我的變更，重新載入最新版
+              </button>
+            </div>
+          )}
+          {conflict && shot.version === baseVersion && (
+            <p role="alert" className="mb-4 rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
+              儲存時發生版本衝突，請重新整理頁面後再改一次。
+            </p>
+          )}
+          <fieldset disabled={readOnly} className="grid gap-4 md:grid-cols-2">
             <TextField
               id={`${prefix}-label`}
               label="鏡號"
@@ -1525,9 +1719,9 @@ function ShotEditor({
               rows={2}
               maxLength={2000}
             />
-          </div>
+          </fieldset>
 
-          <fieldset className="mt-5 rounded-lg border border-[var(--border)] p-3">
+          <fieldset disabled={readOnly} className="mt-5 rounded-lg border border-[var(--border)] p-3">
             <legend className="px-1 text-sm font-bold">台詞</legend>
             <div className="grid gap-4 md:grid-cols-3">
               <div>
@@ -1537,7 +1731,18 @@ function ShotEditor({
                 <select
                   id={`${prefix}-dialogue-type`}
                   value={form.dialogueType}
-                  onChange={(e) => set("dialogueType", e.target.value as Shot["dialogueType"])}
+                  onChange={(e) => {
+                    const next = e.target.value as Shot["dialogueType"];
+                    if (next === "無台詞" && (form.dialogueSpeaker.trim() || form.dialogueText.trim())) {
+                      setForm((f) => ({ ...f, dialogueType: next, dialogueSpeaker: "", dialogueText: "" }));
+                      setDirty(true);
+                      setClearedNote(true);
+                    } else {
+                      set("dialogueType", next);
+                      setClearedNote(false);
+                    }
+                    setDialogueError("");
+                  }}
                   className={inputClass}
                 >
                   <option value="畫內">畫內</option>
@@ -1562,9 +1767,19 @@ function ShotEditor({
                 maxLength={1000}
               />
             </div>
-            <p className="mt-2 text-xs text-[var(--dim)]">
+            <p className="mt-2 text-xs text-[var(--dim)] [overflow-wrap:anywhere]">
               目前台詞表顯示：{dialogueSummary({ ...shot, ...form })}
             </p>
+            {clearedNote && (
+              <p className="mt-1 text-xs text-[var(--accent)]">
+                已清空說話者與台詞內容（選「無台詞」時不保留舊台詞）。
+              </p>
+            )}
+            {dialogueError && (
+              <p role="alert" className="mt-1 text-sm text-[var(--danger)]">
+                {dialogueError}
+              </p>
+            )}
             <div className="mt-3">
               <AreaField
                 id={`${prefix}-silent`}
@@ -1578,7 +1793,7 @@ function ShotEditor({
             </div>
           </fieldset>
 
-          <div className="mt-4 grid gap-4">
+          <fieldset disabled={readOnly} className="mt-4 grid gap-4">
             <AreaField
               id={`${prefix}-sound`}
               label="音效／字幕"
@@ -1597,7 +1812,7 @@ function ShotEditor({
               rows={3}
               maxLength={4000}
             />
-          </div>
+          </fieldset>
 
           <div className="mt-4">
             <ImageSlot
@@ -1609,16 +1824,19 @@ function ShotEditor({
               onUpload={onUploadImage}
               onRemove={onRemoveImage}
               compact
+              readOnly={readOnly}
             />
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            <SaveBar
-              dirty={dirty}
-              saving={save.isPending}
-              onSave={() => save.mutate()}
-              label={`儲存第 ${shot.position} 格`}
-            />
+            {!readOnly && (
+              <SaveBar
+                dirty={dirty}
+                saving={save.isPending}
+                onSave={handleSave}
+                label={`儲存第 ${shot.position} 格`}
+              />
+            )}
             <button
               type="button"
               onClick={() => void copyShot()}

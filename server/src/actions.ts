@@ -1,6 +1,10 @@
 // 影片分鏡工作室 actions：專案與固定 9 格分鏡的 CRUD、圖片 blob、範例專案種子。
+// 權限：寫入只允許 owner 或 edit 角色；view/use 分享者只能讀。
+// 一致性：建專案/種子/刪除用 db.batch 交易；換圖用條件更新＋失敗補償，
+// blob 刪不掉時寫入 blob_cleanup 待清理清單，後續寫入會重試。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import { EXAMPLE_PROJECT, EXAMPLE_SHOTS } from "./example";
 
@@ -39,6 +43,37 @@ const shotFields = {
   prompt: z.string().max(4000).default(""),
 };
 
+/** 台詞交叉驗證：畫內/畫外說話者與台詞都要填；無台詞時兩者必須清空。 */
+function refineDialogue(
+  args: { dialogueType: string; dialogueSpeaker: string; dialogueText: string },
+  ctx: z.RefinementCtx,
+) {
+  if (args.dialogueType === "無台詞") {
+    if (args.dialogueSpeaker.trim() || args.dialogueText.trim()) {
+      ctx.addIssue({
+        code: "custom",
+        message: "選「無台詞」時請清空說話者與台詞內容，避免日後切回出現舊值。",
+        path: ["dialogueType"],
+      });
+    }
+  } else {
+    if (!args.dialogueSpeaker.trim()) {
+      ctx.addIssue({
+        code: "custom",
+        message: "有台詞時請填說話者。",
+        path: ["dialogueSpeaker"],
+      });
+    }
+    if (!args.dialogueText.trim()) {
+      ctx.addIssue({
+        code: "custom",
+        message: "有台詞時請填台詞內容。",
+        path: ["dialogueText"],
+      });
+    }
+  }
+}
+
 const projectSummarySchema = z.object({
   id: z.number(),
   title: z.string(),
@@ -49,6 +84,7 @@ const projectSummarySchema = z.object({
   filledCount: z.number(),
   isExample: z.boolean(),
   gridImageUrl: z.string().nullable(),
+  version: z.number(),
   updatedAt: z.string(),
 });
 
@@ -84,13 +120,20 @@ const shotSchema = z.object({
   prompt: z.string(),
   imageUrl: z.string().nullable(),
   filled: z.boolean(),
+  version: z.number(),
 });
 
 type ProjectRow = typeof schema.projects.$inferSelect;
 type ShotRow = typeof schema.shots.$inferSelect;
 
+/**
+ * 「已填」標準（明定）：核心欄位齊全才算——時間段、構圖、運鏡、動作、
+ * 接續上一格、速度、本格不能變的都要有內容，且台詞完整
+ *（無台詞需寫不說話者；畫內/畫外需說話者＋台詞）。
+ * 只填不說話者、只改台詞類型、只上傳圖片都不算已填。
+ */
 function shotFilled(shot: ShotRow): boolean {
-  const texts = [
+  const core = [
     shot.timeRange,
     shot.composition,
     shot.camera,
@@ -98,13 +141,51 @@ function shotFilled(shot: ShotRow): boolean {
     shot.continuity,
     shot.speed,
     shot.invariants,
-    shot.dialogueSpeaker,
-    shot.dialogueText,
-    shot.silentActors,
-    shot.soundSubtitle,
-    shot.prompt,
   ];
-  return texts.some((t) => t.trim().length > 0) || shot.imageKey != null;
+  if (core.some((t) => t.trim().length === 0)) return false;
+  if (shot.dialogueType === "無台詞") return shot.silentActors.trim().length > 0;
+  return shot.dialogueSpeaker.trim().length > 0 && shot.dialogueText.trim().length > 0;
+}
+
+/** 與 shotFilled 相同標準的 SQL 聚合，列表不載入全部 shots。 */
+const filledCountSql = sql<number>`(
+  SELECT COUNT(*) FROM shots s
+  WHERE s.project_id = projects.id
+    AND trim(s.time_range) <> '' AND trim(s.composition) <> ''
+    AND trim(s.camera) <> '' AND trim(s.action) <> ''
+    AND trim(s.continuity) <> '' AND trim(s.speed) <> ''
+    AND trim(s.invariants) <> ''
+    AND (
+      (s.dialogue_type = '無台詞' AND trim(s.silent_actors) <> '')
+      OR (s.dialogue_type <> '無台詞' AND trim(s.dialogue_speaker) <> '' AND trim(s.dialogue_text) <> '')
+    )
+)`;
+
+/* ---------------- 權限 ---------------- */
+
+function canWrite(ctx: Ctx): boolean {
+  const viewer = ctx.viewer;
+  // 無 viewer 是內部呼叫（owner 的 agent、post-submit、task callback）；
+  // 分享者一律帶 viewer（peer/cloudflare），唯讀角色會在下面被擋。
+  if (!viewer) return true;
+  if (viewer.isOwner) return true;
+  if (viewer.source === "peer") return viewer.role === "edit";
+  if (viewer.source === "local") return viewer.onBehalfOf?.role === "edit";
+  return false;
+}
+
+function requireWrite(ctx: Ctx): void {
+  if (!canWrite(ctx)) {
+    throw new Error("你目前是唯讀權限，無法新增、修改或刪除。請聯絡專案擁有者調整分享權限。");
+  }
+}
+
+/* ---------------- 工具 ---------------- */
+
+function randomToken(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 async function blobUrl(ctx: Ctx, key: string | null): Promise<string | null> {
@@ -124,24 +205,137 @@ async function loadProject(ctx: Ctx, id: number): Promise<ProjectRow> {
   return row;
 }
 
-async function touchProject(ctx: Ctx, id: number): Promise<void> {
+async function loadShot(ctx: Ctx, id: number): Promise<ShotRow> {
   const db = ctx.db<typeof schema>();
-  await db
-    .update(schema.projects)
-    .set({ updatedAt: new Date() })
-    .where(eq(schema.projects.id, id));
+  const rows = await db.select().from(schema.shots).where(eq(schema.shots.id, id)).limit(1);
+  const row = rows[0];
+  if (!row) throw new Error("找不到這一格分鏡，可能已被刪除。");
+  return row;
 }
 
-async function insertBlankShots(ctx: Ctx, projectId: number): Promise<void> {
+async function runBatch(ctx: Ctx, statements: BatchItem<"sqlite">[]): Promise<void> {
   const db = ctx.db<typeof schema>();
-  await db.insert(schema.shots).values(
-    Array.from({ length: 9 }, (_, i) => ({
-      projectId,
-      position: i + 1,
-      shotLabel: `鏡${i + 1}`,
-    })),
-  );
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
 }
+
+/** 刪 blob，失敗寫入待清理清單；回傳是否已清掉。 */
+async function deleteBlobTracked(ctx: Ctx, key: string, reason: string): Promise<boolean> {
+  try {
+    await ctx.blobs.delete(key);
+    return true;
+  } catch {
+    const db = ctx.db<typeof schema>();
+    await db
+      .insert(schema.blobCleanup)
+      .values({ blobKey: key, reason })
+      .onConflictDoNothing()
+      .catch(() => undefined);
+    return false;
+  }
+}
+
+/** 重試待清理清單（寫入操作開頭呼叫）。 */
+async function processCleanup(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.blobCleanup).limit(20).catch(() => []);
+  for (const row of rows) {
+    try {
+      await ctx.blobs.delete(row.blobKey);
+      await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
+    } catch {
+      await db
+        .update(schema.blobCleanup)
+        .set({ attempts: row.attempts + 1 })
+        .where(eq(schema.blobCleanup.blobKey, row.blobKey))
+        .catch(() => undefined);
+    }
+  }
+}
+
+async function pendingCleanupCount(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(schema.blobCleanup)
+    .catch(() => [{ n: 0 }]);
+  return rows[0]?.n ?? 0;
+}
+
+/* ---------------- 範例種子 ----------------
+ * 行為明定：範例只種一次（app_meta.example_seeded 旗標）；
+ * 使用者刪除範例後不會補回。全新 DB 第一次 listProjects（owner/edit
+ * 或內部呼叫）自動種入；唯讀分享者開啟不會觸發寫入。
+ */
+async function ensureExample(ctx: Ctx): Promise<{ created: boolean; projectId: number | null }> {
+  const db = ctx.db<typeof schema>();
+  const meta = await db
+    .select()
+    .from(schema.appMeta)
+    .where(eq(schema.appMeta.key, "example_seeded"))
+    .limit(1);
+  const existing = await db
+    .select()
+    .from(schema.projects)
+    .where(eq(schema.projects.isExample, 1))
+    .limit(1);
+  const found = existing[0];
+  if (meta[0]) return { created: false, projectId: found?.id ?? null };
+  if (found) {
+    await db
+      .insert(schema.appMeta)
+      .values({ key: "example_seeded", value: "1" })
+      .onConflictDoNothing();
+    return { created: false, projectId: found.id };
+  }
+  const token = `example-${randomToken()}`;
+  const now = Date.now();
+  const statements: BatchItem<"sqlite">[] = [
+    db.insert(schema.appMeta).values({ key: "example_seeded", value: "1" }),
+    db.insert(schema.projects).values({
+      ...EXAMPLE_PROJECT,
+      isExample: 1,
+      createToken: token,
+      createdAt: new Date(now),
+      updatedAt: new Date(now),
+    }),
+    ...EXAMPLE_SHOTS.map((shot, i) =>
+      db.run(sql`
+        INSERT INTO shots (
+          project_id, position, shot_label, time_range, composition, camera,
+          action, continuity, speed, invariants, dialogue_speaker, dialogue_text,
+          dialogue_type, silent_actors, sound_subtitle, prompt, version, updated_at
+        )
+        SELECT id, ${i + 1}, ${shot.shotLabel}, ${shot.timeRange}, ${shot.composition},
+          ${shot.camera}, ${shot.action}, ${shot.continuity}, ${shot.speed},
+          ${shot.invariants}, ${shot.dialogueSpeaker}, ${shot.dialogueText},
+          ${shot.dialogueType}, ${shot.silentActors}, ${shot.soundSubtitle},
+          ${shot.prompt}, 1, ${now}
+        FROM projects WHERE create_token = ${token}
+      `),
+    ),
+  ];
+  try {
+    await runBatch(ctx, statements);
+  } catch {
+    // 併發種子：另一邊已種好（旗標/範例 unique 擋下這邊，交易整批回滾）。
+    const again = await db
+      .select()
+      .from(schema.projects)
+      .where(eq(schema.projects.isExample, 1))
+      .limit(1);
+    if (again[0]) return { created: false, projectId: again[0].id };
+    throw new Error("建立範例專案失敗，請重新整理再試。");
+  }
+  const inserted = await db
+    .select()
+    .from(schema.projects)
+    .where(eq(schema.projects.createToken, token))
+    .limit(1);
+  return { created: true, projectId: inserted[0]?.id ?? null };
+}
+
+/* ---------------- 圖片驗證（magic bytes＋尺寸） ---------------- */
 
 const IMAGE_MIME_EXT: Record<string, string> = {
   "image/jpeg": "jpg",
@@ -149,19 +343,158 @@ const IMAGE_MIME_EXT: Record<string, string> = {
   "image/webp": "webp",
   "image/gif": "gif",
 };
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_IMAGE_EDGE = 8000;
+const MAX_IMAGE_PIXELS = 40_000_000;
+
+function decodeBase64(data: string): Uint8Array {
+  const compact = data.replace(/\s/g, "");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact) || compact.length % 4 !== 0) {
+    throw new Error("圖片資料格式不正確（base64 無效），請重新上傳。");
+  }
+  let binary: string;
+  try {
+    binary = atob(compact);
+  } catch {
+    throw new Error("圖片資料格式不正確（base64 解碼失敗），請重新上傳。");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function sniffImageMime(bytes: Uint8Array): string | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function readU16LE(b: Uint8Array, o: number): number {
+  return (b[o] ?? 0) | ((b[o + 1] ?? 0) << 8);
+}
+function readU16BE(b: Uint8Array, o: number): number {
+  return ((b[o] ?? 0) << 8) | (b[o + 1] ?? 0);
+}
+function readU32BE(b: Uint8Array, o: number): number {
+  return (((b[o] ?? 0) << 24) | ((b[o + 1] ?? 0) << 16) | ((b[o + 2] ?? 0) << 8) | (b[o + 3] ?? 0)) >>> 0;
+}
+
+/** 從檔頭解析寬高；解析不到回 null（交由 magic bytes 把關）。 */
+function imageDimensions(bytes: Uint8Array, mime: string): { w: number; h: number } | null {
+  if (mime === "image/png" && bytes.length >= 24) {
+    return { w: readU32BE(bytes, 16), h: readU32BE(bytes, 20) };
+  }
+  if (mime === "image/gif" && bytes.length >= 10) {
+    return { w: readU16LE(bytes, 6), h: readU16LE(bytes, 8) };
+  }
+  if (mime === "image/webp" && bytes.length >= 30) {
+    const kind = String.fromCharCode(bytes[12] ?? 0, bytes[13] ?? 0, bytes[14] ?? 0, bytes[15] ?? 0);
+    if (kind === "VP8X") {
+      const w = 1 + ((bytes[24] ?? 0) | ((bytes[25] ?? 0) << 8) | ((bytes[26] ?? 0) << 16));
+      const h = 1 + ((bytes[27] ?? 0) | ((bytes[28] ?? 0) << 8) | ((bytes[29] ?? 0) << 16));
+      return { w, h };
+    }
+    if (kind === "VP8L" && bytes.length >= 25) {
+      const bits =
+        (bytes[21] ?? 0) | ((bytes[22] ?? 0) << 8) | ((bytes[23] ?? 0) << 16) | ((bytes[24] ?? 0) << 24);
+      return { w: 1 + (bits & 0x3fff), h: 1 + ((bits >> 14) & 0x3fff) };
+    }
+    if (kind === "VP8 " && bytes.length >= 30) {
+      return { w: readU16LE(bytes, 26) & 0x3fff, h: readU16LE(bytes, 28) & 0x3fff };
+    }
+    return null;
+  }
+  if (mime === "image/jpeg") {
+    let o = 2;
+    while (o + 9 < bytes.length) {
+      if (bytes[o] !== 0xff) return null;
+      const marker = bytes[o + 1] ?? 0;
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { h: readU16BE(bytes, o + 5), w: readU16BE(bytes, o + 7) };
+      }
+      const len = readU16BE(bytes, o + 2);
+      if (len < 2) return null;
+      o += 2 + len;
+    }
+    return null;
+  }
+  return null;
+}
+
+function validateImage(bytes: Uint8Array, declaredMime: string): string {
+  if (bytes.length === 0) throw new Error("圖片內容是空的，請換一張再試。");
+  if (bytes.length > MAX_IMAGE_BYTES) throw new Error("圖片太大（上限 12MB），請縮小後再上傳。");
+  const actual = sniffImageMime(bytes);
+  if (!actual) {
+    throw new Error("這不是支援的圖片內容（只接受 JPG、PNG、WebP、GIF），請換一張再試。");
+  }
+  if (actual !== declaredMime) {
+    throw new Error("圖片內容與宣告的格式不一致，請重新上傳原始圖片檔。");
+  }
+  const dims = imageDimensions(bytes, actual);
+  if (dims) {
+    if (dims.w <= 0 || dims.h <= 0) throw new Error("圖片尺寸讀取失敗，請換一張再試。");
+    if (dims.w > MAX_IMAGE_EDGE || dims.h > MAX_IMAGE_EDGE || dims.w * dims.h > MAX_IMAGE_PIXELS) {
+      throw new Error(
+        `圖片像素太大（${dims.w}×${dims.h}，上限長邊 ${MAX_IMAGE_EDGE}px／共 4000 萬像素），請縮小後再上傳。`,
+      );
+    }
+  }
+  return actual;
+}
+
+/* ---------------- Actions ---------------- */
 
 export const Actions = {
   listProjects: defineAction({
-    description: "列出所有分鏡專案（最近更新在前），含已填格數與狀態。",
+    description: "列出所有分鏡專案（最近更新在前），含已填格數與狀態；全新資料庫會自動種入範例專案一次。",
     request: z.object({}),
     response: z.object({ projects: z.array(projectSummarySchema) }),
     async handler(ctx) {
+      // 種子是寫入：只有 owner/edit 或內部呼叫觸發，唯讀分享者不寫入。
+      if (canWrite(ctx)) {
+        await ensureExample(ctx);
+        await processCleanup(ctx);
+      }
       const db = ctx.db<typeof schema>();
       const rows = await db
-        .select()
+        .select({
+          id: schema.projects.id,
+          title: schema.projects.title,
+          style: schema.projects.style,
+          durationSec: schema.projects.durationSec,
+          aspectRatio: schema.projects.aspectRatio,
+          status: schema.projects.status,
+          isExample: schema.projects.isExample,
+          gridImageKey: schema.projects.gridImageKey,
+          version: schema.projects.version,
+          updatedAt: schema.projects.updatedAt,
+          filledCount: filledCountSql,
+        })
         .from(schema.projects)
         .orderBy(desc(schema.projects.updatedAt), desc(schema.projects.id));
-      const allShots = await db.select().from(schema.shots);
       const projects = await Promise.all(
         rows.map(async (row) => ({
           id: row.id,
@@ -170,9 +503,10 @@ export const Actions = {
           durationSec: row.durationSec,
           aspectRatio: row.aspectRatio,
           status: row.status,
-          filledCount: allShots.filter((s) => s.projectId === row.id && shotFilled(s)).length,
+          filledCount: row.filledCount,
           isExample: row.isExample === 1,
           gridImageUrl: await blobUrl(ctx, row.gridImageKey),
+          version: row.version,
           updatedAt: row.updatedAt.toISOString(),
         })),
       );
@@ -181,7 +515,7 @@ export const Actions = {
   }),
 
   getProject: defineAction({
-    description: "取得單一專案的全部欄位與 9 格分鏡（含圖片網址）。",
+    description: "取得單一專案的全部欄位與 9 格分鏡（含圖片網址與版本號）。",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({ project: projectDetailSchema, shots: z.array(shotSchema) }),
     async handler(ctx, args) {
@@ -213,6 +547,7 @@ export const Actions = {
           prompt: s.prompt,
           imageUrl: await blobUrl(ctx, s.imageKey),
           filled: shotFilled(s),
+          version: s.version,
         })),
       );
       return {
@@ -234,6 +569,7 @@ export const Actions = {
           endingProps: row.endingProps,
           invariants: row.invariants,
           notes: row.notes,
+          version: row.version,
           createdAt: row.createdAt.toISOString(),
           updatedAt: row.updatedAt.toISOString(),
         },
@@ -243,44 +579,76 @@ export const Actions = {
   }),
 
   createProject: defineAction({
-    description: "新增專案，並自動產生 9 格空白分鏡。",
+    description: "新增專案，並在同一交易內自動產生 9 格空白分鏡（owner/edit 限定）。",
     request: z.object(projectFields),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      requireWrite(ctx);
+      await processCleanup(ctx);
       const db = ctx.db<typeof schema>();
-      const [inserted] = await db
-        .insert(schema.projects)
-        .values({ ...args, updatedAt: new Date() })
-        .returning();
-      if (!inserted) throw new Error("新增專案失敗，請再試一次。");
-      await insertBlankShots(ctx, inserted.id);
+      const token = `create-${randomToken()}`;
+      const now = Date.now();
+      const statements: BatchItem<"sqlite">[] = [
+        db.insert(schema.projects).values({
+          ...args,
+          createToken: token,
+          createdAt: new Date(now),
+          updatedAt: new Date(now),
+        }),
+        ...Array.from({ length: 9 }, (_, i) =>
+          db.run(sql`
+            INSERT INTO shots (project_id, position, shot_label, version, updated_at)
+            SELECT id, ${i + 1}, ${`鏡${i + 1}`}, 1, ${now}
+            FROM projects WHERE create_token = ${token}
+          `),
+        ),
+      ];
+      await runBatch(ctx, statements);
+      const inserted = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.createToken, token))
+        .limit(1);
+      const row = inserted[0];
+      if (!row) throw new Error("新增專案失敗，請再試一次。");
       ctx.invalidateQueries();
-      return { id: inserted.id };
+      return { id: row.id };
     },
   }),
 
   updateProject: defineAction({
-    description: "更新專案欄位（標題、風格、時長、比例、狀態、開始／轉折／落點等）。",
-    request: z.object({ id: z.number().int().positive(), ...projectFields }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args): Promise<{ ok: true }> {
-      await loadProject(ctx, args.id);
+    description: "更新專案欄位（需帶 expectedVersion 做衝突檢查；owner/edit 限定）。",
+    request: z.object({
+      id: z.number().int().positive(),
+      expectedVersion: z.number().int().positive(),
+      ...projectFields,
+    }),
+    response: z.object({ ok: z.literal(true), version: z.number() }),
+    async handler(ctx, args): Promise<{ ok: true; version: number }> {
+      requireWrite(ctx);
       const db = ctx.db<typeof schema>();
-      const { id, ...fields } = args;
-      await db
+      const { id, expectedVersion, ...fields } = args;
+      const updated = await db
         .update(schema.projects)
-        .set({ ...fields, updatedAt: new Date() })
-        .where(eq(schema.projects.id, id));
+        .set({ ...fields, version: expectedVersion + 1, updatedAt: new Date() })
+        .where(and(eq(schema.projects.id, id), eq(schema.projects.version, expectedVersion)))
+        .returning();
+      if (!updated[0]) {
+        await loadProject(ctx, id); // 不存在會在這裡丟「找不到」
+        throw new Error("專案已被其他裝置或分頁更新，你的修改沒有存入。請重新載入後再改一次。");
+      }
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, version: expectedVersion + 1 };
     },
   }),
 
   deleteProject: defineAction({
-    description: "刪除專案，連同 9 格分鏡與所有上傳圖片一併刪除，不可復原。",
+    description: "刪除專案，連同 9 格分鏡與所有上傳圖片一併刪除，不可復原（owner/edit 限定）。",
     request: z.object({ id: z.number().int().positive() }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args): Promise<{ ok: true }> {
+    response: z.object({ ok: z.literal(true), pendingCleanup: z.number() }),
+    async handler(ctx, args): Promise<{ ok: true; pendingCleanup: number }> {
+      requireWrite(ctx);
+      await processCleanup(ctx);
       const row = await loadProject(ctx, args.id);
       const db = ctx.db<typeof schema>();
       const shotRows = await db
@@ -292,37 +660,59 @@ export const Actions = {
         row.keyframeImageKey,
         ...shotRows.map((s) => s.imageKey),
       ].filter((k): k is string => k != null);
-      await db.delete(schema.shots).where(eq(schema.shots.projectId, args.id));
-      await db.delete(schema.projects).where(eq(schema.projects.id, args.id));
-      await Promise.all(keys.map((k) => ctx.blobs.delete(k).catch(() => undefined)));
+      await runBatch(ctx, [
+        db.delete(schema.shots).where(eq(schema.shots.projectId, args.id)),
+        db.delete(schema.projects).where(eq(schema.projects.id, args.id)),
+      ]);
+      let failed = 0;
+      for (const key of keys) {
+        if (!(await deleteBlobTracked(ctx, key, "刪除專案後清理圖片"))) failed++;
+      }
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, pendingCleanup: Math.max(failed, await pendingCleanupCount(ctx)) };
     },
   }),
 
   updateShot: defineAction({
-    description: "更新單格分鏡的全部欄位（鏡號、時間段、構圖、運鏡、動作、台詞、提示詞等）。",
-    request: z.object({ id: z.number().int().positive(), ...shotFields }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args): Promise<{ ok: true }> {
+    description: "更新單格分鏡的全部欄位（需帶 expectedVersion；台詞交叉驗證；owner/edit 限定）。",
+    request: z
+      .object({
+        id: z.number().int().positive(),
+        expectedVersion: z.number().int().positive(),
+        ...shotFields,
+      })
+      .superRefine(refineDialogue),
+    response: z.object({ ok: z.literal(true), version: z.number() }),
+    async handler(ctx, args): Promise<{ ok: true; version: number }> {
+      requireWrite(ctx);
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.shots).where(eq(schema.shots.id, args.id)).limit(1);
-      const shot = rows[0];
-      if (!shot) throw new Error("找不到這一格分鏡，可能已被刪除。");
-      const { id, ...fields } = args;
-      await db
-        .update(schema.shots)
-        .set({ ...fields, updatedAt: new Date() })
-        .where(eq(schema.shots.id, id));
-      await touchProject(ctx, shot.projectId);
+      const { id, expectedVersion, ...fields } = args;
+      const now = Date.now();
+      // 交易內：條件更新該格＋（成功時才）更新專案時間。
+      const results = await db.batch([
+        db
+          .update(schema.shots)
+          .set({ ...fields, version: expectedVersion + 1, updatedAt: new Date(now) })
+          .where(and(eq(schema.shots.id, id), eq(schema.shots.version, expectedVersion)))
+          .returning(),
+        db.run(sql`
+          UPDATE projects SET updated_at = ${now}
+          WHERE id = (SELECT project_id FROM shots WHERE id = ${id} AND version = ${expectedVersion + 1})
+        `),
+      ]);
+      const updated = results[0] as unknown[];
+      if (!updated[0]) {
+        await loadShot(ctx, id);
+        throw new Error("這一格已被其他裝置或分頁更新，你的修改沒有存入。請重新載入後再改一次。");
+      }
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, version: expectedVersion + 1 };
     },
   }),
 
   uploadImage: defineAction({
     description:
-      "上傳圖片到專案的九宮格分鏡圖、乾淨關鍵畫面，或某一格的畫面圖（base64）。",
+      "上傳圖片到專案的九宮格分鏡圖、乾淨關鍵畫面，或某一格的畫面圖（base64；驗證實際內容；owner/edit 限定）。",
     request: z.object({
       target: z.enum(["grid", "keyframe", "shot"]),
       projectId: z.number().int().positive(),
@@ -330,141 +720,183 @@ export const Actions = {
       dataBase64: z.string().min(1).max(16_000_000),
       mimeType: z.string().max(100),
     }),
-    response: z.object({ ok: z.literal(true), imageUrl: z.string().nullable() }),
-    async handler(ctx, args): Promise<{ ok: true; imageUrl: string | null }> {
-      const ext = IMAGE_MIME_EXT[args.mimeType];
-      if (!ext) throw new Error("只支援 JPG、PNG、WebP、GIF 圖片。");
+    response: z.object({
+      ok: z.literal(true),
+      imageUrl: z.string().nullable(),
+      pendingCleanup: z.number(),
+    }),
+    async handler(ctx, args): Promise<{ ok: true; imageUrl: string | null; pendingCleanup: number }> {
+      requireWrite(ctx);
+      await processCleanup(ctx);
+      if (!IMAGE_MIME_EXT[args.mimeType]) throw new Error("只支援 JPG、PNG、WebP、GIF 圖片。");
+      const bytes = decodeBase64(args.dataBase64);
+      const mime = validateImage(bytes, args.mimeType);
+      const ext = IMAGE_MIME_EXT[mime] ?? "bin";
       const project = await loadProject(ctx, args.projectId);
       const db = ctx.db<typeof schema>();
       let shot: ShotRow | undefined;
       if (args.target === "shot") {
         if (args.shotId == null) throw new Error("缺少要上傳的分鏡格。");
-        const rows = await db
-          .select()
-          .from(schema.shots)
-          .where(eq(schema.shots.id, args.shotId))
-          .limit(1);
-        shot = rows[0];
-        if (!shot || shot.projectId !== args.projectId) {
+        shot = await loadShot(ctx, args.shotId);
+        if (shot.projectId !== args.projectId) {
           throw new Error("找不到這一格分鏡，可能已被刪除。");
         }
       }
-      const binary = atob(args.dataBase64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      if (bytes.length === 0) throw new Error("圖片內容是空的，請換一張再試。");
-      if (bytes.length > 12 * 1024 * 1024) throw new Error("圖片太大（上限 12MB），請縮小後再上傳。");
-      const key =
-        args.target === "shot"
-          ? `projects/${args.projectId}/shot-${args.shotId}-${Date.now()}.${ext}`
-          : `projects/${args.projectId}/${args.target}-${Date.now()}.${ext}`;
-      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
       const oldKey =
         args.target === "grid"
           ? project.gridImageKey
           : args.target === "keyframe"
             ? project.keyframeImageKey
             : (shot?.imageKey ?? null);
-      if (args.target === "grid") {
-        await db
-          .update(schema.projects)
-          .set({ gridImageKey: key, updatedAt: new Date() })
-          .where(eq(schema.projects.id, args.projectId));
-      } else if (args.target === "keyframe") {
-        await db
-          .update(schema.projects)
-          .set({ keyframeImageKey: key, updatedAt: new Date() })
-          .where(eq(schema.projects.id, args.projectId));
-      } else if (shot) {
-        await db
-          .update(schema.shots)
-          .set({ imageKey: key, updatedAt: new Date() })
-          .where(eq(schema.shots.id, shot.id));
-        await touchProject(ctx, args.projectId);
+      const key =
+        args.target === "shot"
+          ? `projects/${args.projectId}/shot-${args.shotId}-${Date.now()}-${randomToken()}.${ext}`
+          : `projects/${args.projectId}/${args.target}-${Date.now()}-${randomToken()}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: mime });
+      // 條件更新：舊 key 沒被別人換掉、專案/格子還在，才指向新圖。
+      let updatedCount = 0;
+      try {
+        if (args.target === "grid" || args.target === "keyframe") {
+          const column =
+            args.target === "grid" ? schema.projects.gridImageKey : schema.projects.keyframeImageKey;
+          const updated = await db
+            .update(schema.projects)
+            .set(
+              args.target === "grid"
+                ? { gridImageKey: key, version: project.version + 1, updatedAt: new Date() }
+                : { keyframeImageKey: key, version: project.version + 1, updatedAt: new Date() },
+            )
+            .where(
+              and(
+                eq(schema.projects.id, args.projectId),
+                eq(schema.projects.version, project.version),
+                oldKey == null ? isNull(column) : eq(column, oldKey),
+              ),
+            )
+            .returning();
+          updatedCount = updated.length;
+        } else if (shot) {
+          const updated = await db
+            .update(schema.shots)
+            .set({ imageKey: key, version: shot.version + 1, updatedAt: new Date() })
+            .where(
+              and(
+                eq(schema.shots.id, shot.id),
+                eq(schema.shots.version, shot.version),
+                oldKey == null ? isNull(schema.shots.imageKey) : eq(schema.shots.imageKey, oldKey),
+              ),
+            )
+            .returning();
+          updatedCount = updated.length;
+          if (updatedCount > 0) {
+            await db
+              .update(schema.projects)
+              .set({ updatedAt: new Date() })
+              .where(eq(schema.projects.id, args.projectId))
+              .catch(() => undefined);
+          }
+        }
+      } catch (e) {
+        await deleteBlobTracked(ctx, key, "上傳寫入失敗後清理新圖");
+        throw e;
       }
+      if (updatedCount === 0) {
+        await deleteBlobTracked(ctx, key, "上傳衝突後清理新圖");
+        throw new Error("圖片剛被其他裝置或分頁更換（或專案已刪除），這次上傳沒有存入，請重新整理後再試。");
+      }
+      let pendingCleanup = 0;
       if (oldKey && oldKey !== key) {
-        await ctx.blobs.delete(oldKey).catch(() => undefined);
+        if (!(await deleteBlobTracked(ctx, oldKey, "換圖後清理舊圖"))) pendingCleanup++;
       }
       ctx.invalidateQueries();
-      return { ok: true, imageUrl: await blobUrl(ctx, key) };
+      return { ok: true, imageUrl: await blobUrl(ctx, key), pendingCleanup };
     },
   }),
 
   removeImage: defineAction({
-    description: "移除專案九宮格圖、乾淨關鍵畫面或某一格的畫面圖。",
+    description: "移除專案九宮格圖、乾淨關鍵畫面或某一格的畫面圖（owner/edit 限定）。",
     request: z.object({
       target: z.enum(["grid", "keyframe", "shot"]),
       projectId: z.number().int().positive(),
       shotId: z.number().int().positive().nullable().default(null),
     }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args): Promise<{ ok: true }> {
+    response: z.object({ ok: z.literal(true), pendingCleanup: z.number() }),
+    async handler(ctx, args): Promise<{ ok: true; pendingCleanup: number }> {
+      requireWrite(ctx);
+      await processCleanup(ctx);
       const project = await loadProject(ctx, args.projectId);
       const db = ctx.db<typeof schema>();
       let oldKey: string | null = null;
-      if (args.target === "grid") {
-        oldKey = project.gridImageKey;
-        await db
+      let updatedCount = 0;
+      if (args.target === "grid" || args.target === "keyframe") {
+        oldKey = args.target === "grid" ? project.gridImageKey : project.keyframeImageKey;
+        const column =
+          args.target === "grid" ? schema.projects.gridImageKey : schema.projects.keyframeImageKey;
+        const updated = await db
           .update(schema.projects)
-          .set({ gridImageKey: null, updatedAt: new Date() })
-          .where(eq(schema.projects.id, args.projectId));
-      } else if (args.target === "keyframe") {
-        oldKey = project.keyframeImageKey;
-        await db
-          .update(schema.projects)
-          .set({ keyframeImageKey: null, updatedAt: new Date() })
-          .where(eq(schema.projects.id, args.projectId));
+          .set(
+            args.target === "grid"
+              ? { gridImageKey: null, version: project.version + 1, updatedAt: new Date() }
+              : { keyframeImageKey: null, version: project.version + 1, updatedAt: new Date() },
+          )
+          .where(
+            and(
+              eq(schema.projects.id, args.projectId),
+              eq(schema.projects.version, project.version),
+              oldKey == null ? isNull(column) : eq(column, oldKey),
+            ),
+          )
+          .returning();
+        updatedCount = updated.length;
       } else {
         if (args.shotId == null) throw new Error("缺少要移除圖片的分鏡格。");
-        const rows = await db
-          .select()
-          .from(schema.shots)
-          .where(eq(schema.shots.id, args.shotId))
-          .limit(1);
-        const shot = rows[0];
-        if (!shot || shot.projectId !== args.projectId) {
+        const shot = await loadShot(ctx, args.shotId);
+        if (shot.projectId !== args.projectId) {
           throw new Error("找不到這一格分鏡，可能已被刪除。");
         }
         oldKey = shot.imageKey;
-        await db
+        const updated = await db
           .update(schema.shots)
-          .set({ imageKey: null, updatedAt: new Date() })
-          .where(eq(schema.shots.id, shot.id));
-        await touchProject(ctx, args.projectId);
+          .set({ imageKey: null, version: shot.version + 1, updatedAt: new Date() })
+          .where(
+            and(
+              eq(schema.shots.id, shot.id),
+              eq(schema.shots.version, shot.version),
+              oldKey == null ? isNull(schema.shots.imageKey) : eq(schema.shots.imageKey, oldKey),
+            ),
+          )
+          .returning();
+        updatedCount = updated.length;
+        if (updatedCount > 0) {
+          await db
+            .update(schema.projects)
+            .set({ updatedAt: new Date() })
+            .where(eq(schema.projects.id, args.projectId))
+            .catch(() => undefined);
+        }
       }
-      if (oldKey) await ctx.blobs.delete(oldKey).catch(() => undefined);
+      if (updatedCount === 0) {
+        throw new Error("圖片剛被其他裝置或分頁更換，這次移除沒有生效，請重新整理後再試。");
+      }
+      let pendingCleanup = 0;
+      if (oldKey) {
+        if (!(await deleteBlobTracked(ctx, oldKey, "移除圖片後清理"))) pendingCleanup++;
+      }
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, pendingCleanup };
     },
   }),
 
   seedExample: defineAction({
-    description: "內建範例專案「哥吉虎大戰金剛肚」（9 格填滿）；已存在時不重複建立。",
+    description:
+      "確保內建範例專案「哥吉虎大戰金剛肚」已種入（只種一次，刪除後不補回；owner/edit 限定，內部呼叫除外）。",
     request: z.object({}),
-    response: z.object({ created: z.boolean(), projectId: z.number() }),
+    response: z.object({ created: z.boolean(), projectId: z.number().nullable() }),
     async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const existing = await db
-        .select()
-        .from(schema.projects)
-        .where(eq(schema.projects.isExample, 1))
-        .limit(1);
-      const found = existing[0];
-      if (found) return { created: false, projectId: found.id };
-      const [inserted] = await db
-        .insert(schema.projects)
-        .values({ ...EXAMPLE_PROJECT, isExample: 1, updatedAt: new Date() })
-        .returning();
-      if (!inserted) throw new Error("建立範例專案失敗。");
-      await db.insert(schema.shots).values(
-        EXAMPLE_SHOTS.map((shot, i) => ({
-          ...shot,
-          projectId: inserted.id,
-          position: i + 1,
-        })),
-      );
-      ctx.invalidateQueries();
-      return { created: true, projectId: inserted.id };
+      requireWrite(ctx);
+      const result = await ensureExample(ctx);
+      if (result.created) ctx.invalidateQueries();
+      return result;
     },
   }),
 } satisfies ActionsModule;

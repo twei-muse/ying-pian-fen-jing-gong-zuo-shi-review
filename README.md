@@ -59,3 +59,19 @@ bun run typecheck
 ## 未包含
 
 - `node_modules/`（可 `bun install` 重裝）、`app.db*`（空間資料庫，含使用者專案與圖片，不推送）、`icon.webp`、`client/dist*`、`server/dist`、`.space-build*/`、`.harness/`、`audits/`、`.xmds-icon`、`*.tsbuildinfo*`。
+
+## 相依限制（SB-14）
+
+`package.json` 有兩個本機絕對路徑相依：
+
+- `@hatch/space-sdk`: `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`
+- `lucide-react`: `file:/home/hatch/workspace/space-deps/.../lucide-react-*.tgz`
+
+這兩個路徑只存在於原 Muse 主機。把 repo clone 到其他機器時，`bun install` 會因找不到 tgz 而失敗，**離開原主機不可直接重現建置**。要在其他環境重建，需先把這兩個相依換成可攜版本（npm registry 版本或隨 repo 附上的 tgz），其餘相依（react、@tanstack/react-query、drizzle-orm、zod、tailwindcss）皆為 registry 版本。
+
+## 行為備註
+
+- 範例專案「哥吉虎大戰金剛肚」只種一次；刪除後不會補回。
+- 寫入只允許 owner 或 edit 角色；view/use 分享者唯讀（server 檢查）。
+- 「已填格」標準：時間段、構圖、運鏡、動作、接續上一格、速度、本格不能變的齊全，且台詞完整（無台詞需寫不說話者；畫內/畫外需說話者＋台詞）。
+- 表單存檔帶版本號做衝突檢查；同時編輯不會互覆蓋，會提示重新載入。

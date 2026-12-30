@@ -9,33 +9,69 @@ export interface ProcessedImage {
 
 const ACCEPTED = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 
-/** 小圖直接送出；大圖先在瀏覽器縮到最長邊 1600px 再送，避免上傳過大。 */
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_EDGE = 8000;
+const MAX_PIXELS = 40_000_000;
+
+/**
+ * 上傳前處理：驗檔案大小與像素上限；小圖原檔送出。
+ * 大圖縮到最長邊 1600px：PNG/WebP 轉 PNG 保留透明，JPEG 轉 JPEG；
+ * GIF 為了保留動畫不轉檔（12MB 內原檔送出，超過請先壓縮）。
+ */
 export async function processImageFile(file: File): Promise<ProcessedImage> {
   if (!file.type.startsWith("image/")) {
     throw new Error("這不是圖片檔，請選 JPG、PNG、WebP 或 GIF。");
   }
-  if (ACCEPTED.includes(file.type) && file.size <= 2_500_000) {
-    const { dataBase64, mimeType } = await fileToBase64(file);
-    return { dataBase64, mimeType };
+  if (!ACCEPTED.includes(file.type)) {
+    throw new Error("只支援 JPG、PNG、WebP、GIF，請先轉檔再上傳。");
+  }
+  if (file.size > MAX_FILE_BYTES) {
+    throw new Error("圖片檔太大（上限 25MB），請先壓縮或縮小後再上傳。");
   }
   const bitmap = await createImageBitmap(file).catch(() => null);
   if (!bitmap) {
-    throw new Error("讀不到這張圖片，請換 JPG 或 PNG 再試。");
+    throw new Error("讀不到這張圖片（內容可能損壞或格式不符），請換 JPG 或 PNG 再試。");
   }
-  const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+  const { width, height } = bitmap;
+  if (width > MAX_EDGE || height > MAX_EDGE || width * height > MAX_PIXELS) {
+    bitmap.close();
+    throw new Error(
+      `圖片像素太大（${width}×${height}，上限長邊 ${MAX_EDGE}px／共 4000 萬像素），請縮小後再上傳。`,
+    );
+  }
+  if (file.size <= 2_500_000) {
+    bitmap.close();
+    const { dataBase64, mimeType } = await fileToBase64(file);
+    return { dataBase64, mimeType };
+  }
+  if (file.type === "image/gif") {
+    bitmap.close();
+    if (file.size > 12 * 1024 * 1024) {
+      throw new Error("GIF 太大（上限 12MB），為了保留動畫不會自動轉檔，請先壓縮後再上傳。");
+    }
+    const { dataBase64, mimeType } = await fileToBase64(file);
+    return { dataBase64, mimeType };
+  }
+  const scale = Math.min(1, 1600 / Math.max(width, height));
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
   const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("瀏覽器無法處理這張圖片，請換一張再試。");
+  if (!ctx) {
+    bitmap.close();
+    throw new Error("瀏覽器無法處理這張圖片，請換一張再試。");
+  }
   ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
+  // PNG/WebP 可能有透明背景，轉 PNG 保留；JPEG 維持 JPEG。
+  const keepAlpha = file.type === "image/png" || file.type === "image/webp";
+  const outType = keepAlpha ? "image/png" : "image/jpeg";
   const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, "image/jpeg", 0.85),
+    canvas.toBlob(resolve, outType, 0.85),
   );
   if (!blob) throw new Error("瀏覽器無法處理這張圖片，請換一張再試。");
   const { dataBase64, mimeType } = await fileToBase64(
-    new File([blob], "image.jpg", { type: "image/jpeg" }),
+    new File([blob], keepAlpha ? "image.png" : "image.jpg", { type: outType }),
   );
   return { dataBase64, mimeType };
 }
@@ -49,6 +85,7 @@ interface ImageSlotProps {
   onUpload: (image: ProcessedImage) => void;
   onRemove: () => void;
   compact?: boolean;
+  readOnly?: boolean;
 }
 
 export function ImageSlot({
@@ -60,13 +97,14 @@ export function ImageSlot({
   onUpload,
   onRemove,
   compact = false,
+  readOnly = false,
 }: ImageSlotProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
 
   const handleFile = async (file: File | undefined | null) => {
-    if (!file) return;
+    if (!file || readOnly) return;
     setError("");
     try {
       onUpload(await processImageFile(file));
@@ -154,6 +192,7 @@ export function ImageSlot({
         </div>
       )}
 
+      {!readOnly && (
       <div className="mt-3 flex flex-wrap gap-2">
         <button
           type="button"
@@ -192,6 +231,7 @@ export function ImageSlot({
           </button>
         )}
       </div>
+      )}
       <input
         ref={fileRef}
         type="file"
