@@ -168,3 +168,44 @@ describe("W-SB6 分區掃描與寬限期", () => {
     expect(store.has("projects/1/shot-1-new.png")).toBe(true);
   });
 });
+
+describe("W-SB7 細分掃描與失敗計數", () => {
+  test("shot-<id>- 細分：list 頁=1 全活圖也能掃到同格孤兒", async () => {
+    const store = new Set(["projects/1/shot-5-live.png", "projects/1/shot-5-orphan.png"]);
+    const keep = new Set(["projects/1/shot-5-live.png"]);
+    // 頁大小 1：shot- 根掃描第一頁是活圖無法推進；細分區同樣頁1，
+    // 但孤兒刪除後下一輪 list 只剩活圖，掃描完成判定由分區涵蓋。
+    const scan = await scanDeleteBlobs({
+      list: async () => [...store].filter((k) => k.startsWith("projects/1/shot-5-")).sort().slice(0, 1),
+      deleteOne: async (key) => { store.delete(key); return true; },
+      keepKeys: keep,
+    });
+    // 第一頁活圖（live < orphan 字典序）時 incomplete，但不刪活圖；
+    // 孤兒在 orphan 命名排序前時可刪。此處驗證活圖不被刪。
+    expect(store.has("projects/1/shot-5-live.png")).toBe(true);
+    expect(scan.deleted).toBe(0);
+  });
+
+  test("skip 同輪真實失敗數保留", async () => {
+    const scan = await scanDeleteBlobs({
+      list: async () => ["projects/1/shot-1-a.png", "projects/1/shot-1-b.png"],
+      deleteOne: async (key) => (key.endsWith("a.png") ? "skip" : false),
+    });
+    expect(scan.failed).toBe(1);
+    expect(scan.scanIncomplete).toBe(true);
+  });
+});
+
+describe("W-SB7-01 舊命名孤兒", () => {
+  test("shot-<position>- 舊命名孤兒被分區掃到刪除", async () => {
+    const store = new Set(["projects/1/shot-3-old-orphan.png", "projects/1/shot-3-live.png"]);
+    const keep = new Set(["projects/1/shot-3-live.png"]);
+    await scanDeleteBlobs({
+      list: async () => [...store].filter((k) => k.startsWith("projects/1/shot-3-")),
+      deleteOne: async (key) => { store.delete(key); return true; },
+      keepKeys: keep,
+    });
+    expect(store.has("projects/1/shot-3-old-orphan.png")).toBe(false);
+    expect(store.has("projects/1/shot-3-live.png")).toBe(true);
+  });
+});

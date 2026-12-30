@@ -304,7 +304,12 @@ const BLOB_GRACE_MS = 5 * 60 * 1000;
 async function guardedDelete(ctx: Ctx, key: string, prefix: string): Promise<boolean | "skip"> {
   const referenced = await referencedImageKeys(ctx, prefix);
   if (referenced.has(key)) return "skip";
-  const meta = await ctx.blobs.head(key).catch(() => null);
+  let meta;
+  try {
+    meta = await ctx.blobs.head(key);
+  } catch {
+    return "skip"; // head 失敗無法確認建立時間，保留重掃不直接刪（W-SB7-03）
+  }
   if (meta && Date.now() - meta.createdAtMs < BLOB_GRACE_MS) return "skip";
   return deleteBlobTracked(ctx, key, "待清理重掃");
 }
@@ -317,7 +322,25 @@ async function guardedDelete(ctx: Ctx, key: string, prefix: string): Promise<boo
  */
 async function scanProjectPrefix(ctx: Ctx, prefix: string) {
   const keepKeys = await referencedImageKeys(ctx, prefix);
-  const partitions = [`${prefix}grid-`, `${prefix}keyframe-`, `${prefix}shot-`];
+  const projectId = Number(prefix.match(/^projects\/(\d+)\/$/)?.[1] ?? NaN);
+  const db = ctx.db<typeof schema>();
+  const shotIds = Number.isFinite(projectId)
+    ? (await db
+        .select({ id: schema.shots.id })
+        .from(schema.shots)
+        .where(eq(schema.shots.projectId, projectId))
+        .catch(() => [])).map((row) => row.id)
+    : [];
+  // shot-<shotId>- 細分：每區至多一張活圖，list 頁再小也能推進（W-SB7-01）；
+  // 專案已刪除查不到 shot id 時退回 shot- 根掃描（無活圖，刪除可推進）。
+  const partitionIds = [...new Set([...shotIds, 1, 2, 3, 4, 5, 6, 7, 8, 9])];
+  const partitions = [
+    `${prefix}grid-`,
+    `${prefix}keyframe-`,
+    ...(shotIds.length > 0
+      ? partitionIds.map((id) => `${prefix}shot-${id}-`)
+      : [`${prefix}shot-`]),
+  ];
   let deleted = 0;
   let failed = 0;
   let scanFailed = false;
@@ -393,8 +416,14 @@ async function processCleanup(ctx: Ctx): Promise<void> {
           await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
           continue;
         }
-        const meta = await ctx.blobs.head(row.blobKey).catch(() => null);
-        if (meta && Date.now() - meta.createdAtMs < BLOB_GRACE_MS) {
+        let meta = null;
+        let headFailed = false;
+        try {
+          meta = await ctx.blobs.head(row.blobKey);
+        } catch {
+          headFailed = true;
+        }
+        if (headFailed || (meta && Date.now() - meta.createdAtMs < BLOB_GRACE_MS)) {
           await db
             .update(schema.blobCleanup)
             .set({ attempts: row.attempts + 1 })
@@ -865,7 +894,14 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
         // 先擋大幀與總量上限，再收集 sub-blocks 做 LZW 驗證（W-SB6-04）。
         if (imgW > MAX_IMAGE_EDGE || imgH > MAX_IMAGE_EDGE || imgW * imgH > MAX_IMAGE_PIXELS) bad();
         totalPixels += imgW * imgH;
-        if (images >= 200 || totalPixels > MAX_IMAGE_PIXELS) bad();
+        if (images >= 200) {
+          throw new Error(`GIF 幀數超過上限 200 幀（目前至少 ${images + 1} 幀），請減少幀數再上傳。`);
+        }
+        if (totalPixels > MAX_IMAGE_PIXELS) {
+          throw new Error(
+            `GIF 總像素超過上限 ${MAX_IMAGE_PIXELS.toLocaleString()}（目前 ${totalPixels.toLocaleString()}），請縮小尺寸或減少幀數再上傳。`,
+          );
+        }
         const chunks: Uint8Array[] = [];
         let dataLength = 0;
         while (o < bytes.length) {

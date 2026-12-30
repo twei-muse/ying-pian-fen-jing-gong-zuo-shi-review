@@ -42,7 +42,7 @@ export async function scanDeleteBlobs(args: {
     }
     if (skipped) {
       // 有太新/剛被引用的 blob 跳過：保留重掃記錄，寬限期後再清。
-      return { deleted, failed: 0, scanFailed, scanIncomplete: true };
+      return { deleted, failed: realFailed, scanFailed, scanIncomplete: true };
     }
   }
   // 輪次上限用完仍未掃空：標記未完成，呼叫端記錄待重掃，不靜默漏掃。
