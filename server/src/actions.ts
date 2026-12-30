@@ -310,7 +310,8 @@ async function guardedDelete(ctx: Ctx, key: string, prefix: string): Promise<boo
   } catch {
     return "skip"; // head 失敗無法確認建立時間，保留重掃不直接刪（W-SB7-03）
   }
-  if (meta && Date.now() - meta.createdAtMs < BLOB_GRACE_MS) return "skip";
+  if (meta === null) return "skip"; // list 有、head 無：不一致，保留一輪再確認（W-SB9-03）
+  if (Date.now() - meta.createdAtMs < BLOB_GRACE_MS) return "skip";
   return deleteBlobTracked(ctx, key, "待清理重掃");
 }
 
@@ -346,17 +347,22 @@ async function scanProjectPrefix(ctx: Ctx, prefix: string) {
   let scanFailed = false;
   let scanIncomplete = false;
   // 成本控制（W-SB8-01）：先根 list 一次，只掃有列出 key 的分區；
-  // 根 list 達 50 筆可能被分頁截斷時才全分區掃描。無待清理時
+  // 根 list 達 12 筆（超過活圖上限 11）可能被分頁截斷時全分區掃描。無待清理時
   // processCleanup 本就因 blob_cleanup 無列而略過。
   const rootListed = await ctx.blobs.list(prefix).catch(() => null);
   const activePartitions =
-    rootListed === null || rootListed.length >= 50
+    rootListed === null || rootListed.length >= 12
       ? partitions
       : partitions.filter((part) => rootListed.some((item) => item.key.startsWith(part)));
+  const deletedKeys = new Set<string>();
   for (const part of activePartitions) {
     const scan = await scanDeleteBlobs({
       list: async () => (await ctx.blobs.list(part)).map((item) => item.key),
-      deleteOne: (key) => guardedDelete(ctx, key, prefix),
+      deleteOne: async (key) => {
+        const result = await guardedDelete(ctx, key, prefix);
+        if (result === true) deletedKeys.add(key);
+        return result;
+      },
       keepKeys,
     });
     deleted += scan.deleted;
@@ -364,8 +370,15 @@ async function scanProjectPrefix(ctx: Ctx, prefix: string) {
     scanFailed = scanFailed || scan.scanFailed;
     scanIncomplete = scanIncomplete || scan.scanIncomplete;
   }
+  let rootListUsed = false;
   const root = await scanDeleteBlobs({
-    list: async () => (await ctx.blobs.list(prefix)).map((item) => item.key),
+    list: async () => {
+      if (!rootListUsed && rootListed !== null) {
+        rootListUsed = true;
+        return rootListed.map((item) => item.key).filter((key) => !deletedKeys.has(key));
+      }
+      return (await ctx.blobs.list(prefix)).map((item) => item.key);
+    },
     deleteOne: (key) => guardedDelete(ctx, key, prefix),
     keepKeys,
   });
@@ -796,7 +809,9 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
     }
     // 先查尺寸上限再 inflate，串流計數上限中止。
     if (width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE || width * height > MAX_IMAGE_PIXELS) {
-      bad();
+      throw new Error(
+        `PNG 超過上限：長邊 ${MAX_IMAGE_EDGE}px、像素 ${MAX_IMAGE_PIXELS.toLocaleString()}（目前 ${width}×${height}），請縮小尺寸再上傳。`,
+      );
     }
     const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : 4;
     const rowBytes = (w: number) => Math.ceil((w * channels * bitDepth) / 8);
@@ -977,7 +992,7 @@ async function validateImage(bytes: Uint8Array, declaredMime: string): Promise<s
     if (dims.w <= 0 || dims.h <= 0) throw new Error("圖片尺寸讀取失敗，請換一張再試。");
     if (dims.w > MAX_IMAGE_EDGE || dims.h > MAX_IMAGE_EDGE || dims.w * dims.h > MAX_IMAGE_PIXELS) {
       throw new Error(
-        `圖片像素太大（${dims.w}×${dims.h}，上限長邊 ${MAX_IMAGE_EDGE}px／共 4000 萬像素），請縮小後再上傳。`,
+        `${actual === "image/jpeg" ? "JPEG" : actual === "image/webp" ? "WebP" : "圖片"} 超過上限：長邊 ${MAX_IMAGE_EDGE}px、像素 ${MAX_IMAGE_PIXELS.toLocaleString()}（目前 ${dims.w}×${dims.h}），請縮小尺寸再上傳。`,
       );
     }
   }

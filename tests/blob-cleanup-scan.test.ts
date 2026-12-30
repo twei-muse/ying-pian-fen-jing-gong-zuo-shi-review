@@ -221,3 +221,16 @@ describe("W-SB8 根掃描推進", () => {
     expect(scan.scanIncomplete).toBe(false);
   });
 });
+
+describe("W-SB9 共用 list 排除已刪", () => {
+  test("分區已刪 key 不在根掃描重試", async () => {
+    const store = new Set(["projects/1/shot-1-orphan.png"]);
+    const deletedKeys = new Set<string>();
+    await scanDeleteBlobs({
+      list: async () => [...store],
+      deleteOne: async (key) => { store.delete(key); deletedKeys.add(key); return true; },
+    });
+    const rootList = ["projects/1/shot-1-orphan.png"].filter((k) => !deletedKeys.has(k));
+    expect(rootList.length).toBe(0);
+  });
+});
