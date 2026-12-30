@@ -7,24 +7,24 @@ import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import { EXAMPLE_PROJECT, EXAMPLE_SHOTS } from "./example";
-import { scanDeleteBlobs } from "./blobCleanupScan";
+import { collectReferencedKeys, scanDeleteBlobs } from "./blobCleanupScan";
 
 const statusSchema = z.enum(schema.PROJECT_STATUSES);
 const dialogueTypeSchema = z.enum(schema.DIALOGUE_TYPES);
 
 const projectFields = {
   title: z.string().trim().min(1, "請輸入專案標題").max(100),
-  style: z.string().max(100).default(""),
+  style: z.string().trim().max(100).default(""),
   durationSec: z.number().positive().max(3600).nullable().default(null),
-  aspectRatio: z.string().max(20).default(""),
+  aspectRatio: z.string().trim().max(20).default(""),
   status: statusSchema.default("分鏡確認中"),
-  titleCard: z.string().max(500).default(""),
-  storyStart: z.string().max(2000).default(""),
-  storyTurn: z.string().max(2000).default(""),
-  storyEnd: z.string().max(2000).default(""),
-  endingProps: z.string().max(2000).default(""),
-  invariants: z.string().max(3000).default(""),
-  notes: z.string().max(3000).default(""),
+  titleCard: z.string().trim().max(500).default(""),
+  storyStart: z.string().trim().max(2000).default(""),
+  storyTurn: z.string().trim().max(2000).default(""),
+  storyEnd: z.string().trim().max(2000).default(""),
+  endingProps: z.string().trim().max(2000).default(""),
+  invariants: z.string().trim().max(3000).default(""),
+  notes: z.string().trim().max(3000).default(""),
 };
 
 const shotFields = {
@@ -273,6 +273,26 @@ async function deleteBlobTracked(ctx: Ctx, key: string, reason: string): Promise
   }
 }
 
+/** 專案目前引用的全部 image key（重掃時保留活圖，SB5-01）。 */
+async function referencedImageKeys(ctx: Ctx, prefix: string): Promise<Set<string>> {
+  const match = prefix.match(/^projects\/(\d+)\/$/);
+  if (!match?.[1]) return new Set();
+  const projectId = Number(match[1]);
+  const db = ctx.db<typeof schema>();
+  const projectRows = await db
+    .select()
+    .from(schema.projects)
+    .where(eq(schema.projects.id, projectId))
+    .limit(1);
+  const project = projectRows[0];
+  if (!project) return new Set(); // 專案已刪除：全部可清
+  const shotRows = await db
+    .select()
+    .from(schema.shots)
+    .where(eq(schema.shots.projectId, projectId));
+  return collectReferencedKeys(project, shotRows);
+}
+
 /** 重試待清理清單（寫入操作開頭呼叫）。scan: 前綴列代表掃描未完成，重新掃描該 prefix。 */
 async function processCleanup(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
@@ -292,9 +312,11 @@ async function processCleanup(ctx: Ctx): Promise<void> {
     try {
       if (row.blobKey.startsWith("scan:")) {
         const prefix = row.blobKey.slice("scan:".length);
+        const keepKeys = await referencedImageKeys(ctx, prefix);
         const scan = await scanDeleteBlobs({
           list: async () => (await ctx.blobs.list(prefix)).map((item) => item.key),
           deleteOne: (key) => deleteBlobTracked(ctx, key, "待清理重掃"),
+          keepKeys,
         });
         scannedPrefixes.push(prefix);
         if (!scan.scanFailed && !scan.scanIncomplete && scan.failed === 0) {
@@ -527,12 +549,24 @@ function crc32(bytes: Uint8Array, start: number, end: number): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-async function inflateZlib(data: Uint8Array): Promise<Uint8Array | null> {
+/** 串流 inflate 並計數，超過上限立即中止（防解壓炸彈）。 */
+async function inflateZlibCapped(data: Uint8Array, cap: number): Promise<number | null> {
   try {
     const stream = new Blob([data.slice().buffer as ArrayBuffer])
       .stream()
       .pipeThrough(new DecompressionStream("deflate"));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
+    const reader = stream.getReader();
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value?.length ?? 0;
+      if (total > cap) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+    }
+    return total;
   } catch {
     return null;
   }
@@ -650,13 +684,30 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
       idat.set(part, offset);
       offset += part.length;
     }
-    const raw = await inflateZlib(idat);
-    if (!raw) bad();
-    if (interlace === 0 && raw) {
-      const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : 4;
-      const rowBytes = Math.ceil((width * channels * bitDepth) / 8);
-      if (raw.length !== height * (1 + rowBytes)) bad();
+    // 先查尺寸上限再 inflate，串流計數上限中止。
+    if (width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE || width * height > MAX_IMAGE_PIXELS) {
+      bad();
     }
+    const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : 4;
+    const rowBytes = (w: number) => Math.ceil((w * channels * bitDepth) / 8);
+    let expected: number;
+    if (interlace === 1) {
+      // Adam7 七個 pass 的原始資料量
+      const passes: Array<[number, number, number, number]> = [
+        [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4],
+        [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2],
+      ];
+      expected = 0;
+      for (const [x0, y0, dx, dy] of passes) {
+        const pw = Math.max(0, Math.ceil((width - x0) / dx));
+        const ph = Math.max(0, Math.ceil((height - y0) / dy));
+        if (pw > 0 && ph > 0) expected += ph * (1 + rowBytes(pw));
+      }
+    } else {
+      expected = height * (1 + rowBytes(width));
+    }
+    const rawLength = await inflateZlibCapped(idat, expected);
+    if (rawLength === null || rawLength !== expected) bad();
   } else if (mime === "image/jpeg") {
     let o = 2;
     let seenSof = false;
@@ -747,6 +798,7 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
           for (let i = 0; i < size; i++) dataParts.push(bytes[o + i] ?? 0);
           o += size;
         }
+        if (imgW > MAX_IMAGE_EDGE || imgH > MAX_IMAGE_EDGE || imgW * imgH > MAX_IMAGE_PIXELS) bad();
         if (!validateGifLzw(new Uint8Array(dataParts), minCodeSize, imgW * imgH)) bad();
         images++;
       } else {

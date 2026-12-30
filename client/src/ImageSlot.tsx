@@ -47,7 +47,11 @@ export async function processImageFile(file: File): Promise<ProcessedImage> {
     throw new Error("讀不到這張圖片（內容可能損壞或格式不符），請換 JPG 或 PNG 再試。");
   }
   const { width, height } = bitmap;
-  if (width !== headerDims.w || height !== headerDims.h) {
+  // EXIF 方向旋轉的合法 JPEG 解碼後寬高互換，允許互換比對。
+  const dimsMatch =
+    (width === headerDims.w && height === headerDims.h) ||
+    (file.type === "image/jpeg" && width === headerDims.h && height === headerDims.w);
+  if (!dimsMatch) {
     bitmap.close();
     throw new Error("圖片檔頭尺寸與實際解碼尺寸不一致，請換一張完整的圖片再上傳。");
   }
