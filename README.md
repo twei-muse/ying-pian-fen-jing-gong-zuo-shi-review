@@ -125,3 +125,8 @@ bun run typecheck
 - PNG inflate 串流計數設輸出上限、先查尺寸上限再解壓；EXIF 方向
   旋轉的合法 JPEG 允許寬高互換比對；標題卡／開始／轉折等欄位
   server 與表單 trim 一致，避免誤判衝突。
+
+- W-SB6 清理掃描改以 grid-/keyframe-/shot- 子前綴分區掃描，第一頁
+  全活圖時後頁孤兒仍掃得到；刪除前再查引用、新 blob 有 5 分鐘寬限期，
+  個別 key 待清理刪除前同樣查引用；GIF 驗證改 typed array 並設總幀數
+  與總像素上限。未實測：平台 list 真實分頁、故障注入、owner 實機。

@@ -294,6 +294,68 @@ async function referencedImageKeys(ctx: Ctx, prefix: string): Promise<Set<string
 }
 
 /** 重試待清理清單（寫入操作開頭呼叫）。scan: 前綴列代表掃描未完成，重新掃描該 prefix。 */
+
+const BLOB_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * 刪除前再確認引用與建立時間（W-SB6-02/03）：併發上傳的新 blob 在 DB
+ * 切換前不在引用清單快照內，建立時間太新先跳過保留重掃；已被引用不刪。
+ */
+async function guardedDelete(ctx: Ctx, key: string, prefix: string): Promise<boolean | "skip"> {
+  const referenced = await referencedImageKeys(ctx, prefix);
+  if (referenced.has(key)) return "skip";
+  const meta = await ctx.blobs.head(key).catch(() => null);
+  if (meta && Date.now() - meta.createdAtMs < BLOB_GRACE_MS) return "skip";
+  return deleteBlobTracked(ctx, key, "待清理重掃");
+}
+
+/**
+ * 分區掃描（W-SB6-01）：list 無游標分頁，第一頁全活圖無法推進；
+ * 以 grid-/keyframe-/shot- 子前綴分區掃描（每區至多一張活圖），
+ * 後頁孤兒掃得到、待清理能清零。根掃描補未知命名，其 incomplete
+ * 若僅因活圖頁且分區已涵蓋，不視為未完成；寬限期 skip 仍保留重掃。
+ */
+async function scanProjectPrefix(ctx: Ctx, prefix: string) {
+  const keepKeys = await referencedImageKeys(ctx, prefix);
+  const partitions = [`${prefix}grid-`, `${prefix}keyframe-`, `${prefix}shot-`];
+  let deleted = 0;
+  let failed = 0;
+  let scanFailed = false;
+  let scanIncomplete = false;
+  for (const part of partitions) {
+    const scan = await scanDeleteBlobs({
+      list: async () => (await ctx.blobs.list(part)).map((item) => item.key),
+      deleteOne: (key) => guardedDelete(ctx, key, prefix),
+      keepKeys,
+    });
+    deleted += scan.deleted;
+    failed += scan.failed;
+    scanFailed = scanFailed || scan.scanFailed;
+    scanIncomplete = scanIncomplete || scan.scanIncomplete;
+  }
+  const root = await scanDeleteBlobs({
+    list: async () => (await ctx.blobs.list(prefix)).map((item) => item.key),
+    deleteOne: (key) => guardedDelete(ctx, key, prefix),
+    keepKeys,
+  });
+  deleted += root.deleted;
+  failed += root.failed;
+  scanFailed = scanFailed || root.scanFailed;
+  if (root.scanIncomplete && root.failed === 0 && !scanIncomplete) {
+    const listed = await ctx.blobs.list(prefix).catch(() => []);
+    const uncovered = listed.filter(
+      (item) =>
+        !partitions.some((part) => item.key.startsWith(part)) &&
+        !keepKeys.has(item.key) &&
+        Date.now() - item.createdAtMs >= BLOB_GRACE_MS,
+    );
+    if (uncovered.length > 0) scanIncomplete = true;
+  } else {
+    scanIncomplete = scanIncomplete || root.scanIncomplete;
+  }
+  return { deleted, failed, scanFailed, scanIncomplete };
+}
+
 async function processCleanup(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.blobCleanup).limit(20).catch(() => []);
@@ -312,12 +374,7 @@ async function processCleanup(ctx: Ctx): Promise<void> {
     try {
       if (row.blobKey.startsWith("scan:")) {
         const prefix = row.blobKey.slice("scan:".length);
-        const keepKeys = await referencedImageKeys(ctx, prefix);
-        const scan = await scanDeleteBlobs({
-          list: async () => (await ctx.blobs.list(prefix)).map((item) => item.key),
-          deleteOne: (key) => deleteBlobTracked(ctx, key, "待清理重掃"),
-          keepKeys,
-        });
+        const scan = await scanProjectPrefix(ctx, prefix);
         scannedPrefixes.push(prefix);
         if (!scan.scanFailed && !scan.scanIncomplete && scan.failed === 0) {
           await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
@@ -328,6 +385,22 @@ async function processCleanup(ctx: Ctx): Promise<void> {
             .where(eq(schema.blobCleanup.blobKey, row.blobKey));
         }
         continue;
+      }
+      const projectPrefix = row.blobKey.match(/^projects\/\d+\//)?.[0];
+      if (projectPrefix) {
+        const referenced = await referencedImageKeys(ctx, projectPrefix);
+        if (referenced.has(row.blobKey)) {
+          await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
+          continue;
+        }
+        const meta = await ctx.blobs.head(row.blobKey).catch(() => null);
+        if (meta && Date.now() - meta.createdAtMs < BLOB_GRACE_MS) {
+          await db
+            .update(schema.blobCleanup)
+            .set({ attempts: row.attempts + 1 })
+            .where(eq(schema.blobCleanup.blobKey, row.blobKey));
+          continue;
+        }
       }
       await ctx.blobs.delete(row.blobKey);
       await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
@@ -758,6 +831,7 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
     const packed = bytes[10] ?? 0;
     if (packed & 0x80) o += 3 * 2 ** ((packed & 0x07) + 1);
     let images = 0;
+    let totalPixels = 0;
     let seenTrailer = false;
     const skipSubBlocks = () => {
       while (o < bytes.length) {
@@ -788,18 +862,28 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
         if (imgPacked & 0x80) o += 3 * 2 ** ((imgPacked & 0x07) + 1);
         const minCodeSize = bytes[o] ?? 0;
         o++;
-        // 收集 sub-blocks 並做 LZW 解碼驗證，後續幀資料損壞也會被擋。
-        const dataParts: number[] = [];
+        // 先擋大幀與總量上限，再收集 sub-blocks 做 LZW 驗證（W-SB6-04）。
+        if (imgW > MAX_IMAGE_EDGE || imgH > MAX_IMAGE_EDGE || imgW * imgH > MAX_IMAGE_PIXELS) bad();
+        totalPixels += imgW * imgH;
+        if (images >= 200 || totalPixels > MAX_IMAGE_PIXELS) bad();
+        const chunks: Uint8Array[] = [];
+        let dataLength = 0;
         while (o < bytes.length) {
           const size = bytes[o] ?? 0;
           o++;
           if (size === 0) break;
           if (o + size > bytes.length) bad();
-          for (let i = 0; i < size; i++) dataParts.push(bytes[o + i] ?? 0);
+          chunks.push(bytes.subarray(o, o + size));
+          dataLength += size;
           o += size;
         }
-        if (imgW > MAX_IMAGE_EDGE || imgH > MAX_IMAGE_EDGE || imgW * imgH > MAX_IMAGE_PIXELS) bad();
-        if (!validateGifLzw(new Uint8Array(dataParts), minCodeSize, imgW * imgH)) bad();
+        const data = new Uint8Array(dataLength);
+        let writeAt = 0;
+        for (const chunk of chunks) {
+          data.set(chunk, writeAt);
+          writeAt += chunk.length;
+        }
+        if (!validateGifLzw(data, minCodeSize, imgW * imgH)) bad();
         images++;
       } else {
         bad();
@@ -1056,11 +1140,7 @@ export const Actions = {
       // 刪列後分頁掃描該專案的 blob：逐批刪除 list 回傳項目（包含已知
       // keys）後再掃描，直到掃不到為止；同時上傳在讀 keys 後、刪列前完成
       // 切換的新圖也會被掃到。刪除失敗記錄待清理並繼續掃下一批。
-      const scan = await scanDeleteBlobs({
-        list: async () =>
-          (await ctx.blobs.list(`projects/${args.id}/`)).map((item) => item.key),
-        deleteOne: (key) => deleteBlobTracked(ctx, key, "刪除專案後清理圖片"),
-      });
+      const scan = await scanProjectPrefix(ctx, `projects/${args.id}/`);
       // 已知 keys 若不在掃描範圍內（例如掃描失敗），也逐一嘗試清理。
       let failed = scan.failed + (scan.scanFailed ? 1 : 0) + (scan.scanIncomplete ? 1 : 0);
       if (scan.scanIncomplete || scan.scanFailed) {

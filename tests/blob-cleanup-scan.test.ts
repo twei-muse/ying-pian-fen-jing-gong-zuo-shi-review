@@ -133,3 +133,38 @@ describe("scanDeleteBlobs", () => {
     expect(result.scanFailed).toBe(true);
   });
 });
+
+describe("W-SB6 分區掃描與寬限期", () => {
+  test("分區掃描：根目錄第一頁全活圖，shot 分區後頁孤兒掃得到", async () => {
+    // 平台 list 分頁模擬：每 prefix 只回前 2 筆
+    const store = new Set([
+      "projects/1/grid-a.png",
+      "projects/1/keyframe-b.png",
+      "projects/1/shot-1-live.png",
+      "projects/1/shot-1-orphan.png",
+    ]);
+    const listPage = (prefix: string) =>
+      [...store].filter((k) => k.startsWith(prefix)).sort().slice(0, 2);
+    const keep = new Set(["projects/1/grid-a.png", "projects/1/keyframe-b.png", "projects/1/shot-1-live.png"]);
+    for (const part of ["projects/1/grid-", "projects/1/keyframe-", "projects/1/shot-"]) {
+      await scanDeleteBlobs({
+        list: async () => listPage(part),
+        deleteOne: async (key) => { store.delete(key); return true; },
+        keepKeys: keep,
+      });
+    }
+    expect(store.has("projects/1/shot-1-orphan.png")).toBe(false);
+    expect(store.has("projects/1/shot-1-live.png")).toBe(true);
+  });
+
+  test("併發新 blob skip：不刪且 scanIncomplete 保留重掃", async () => {
+    const store = new Set(["projects/1/shot-1-new.png"]);
+    const scan = await scanDeleteBlobs({
+      list: async () => [...store],
+      deleteOne: async () => "skip",
+    });
+    expect(scan.scanIncomplete).toBe(true);
+    expect(scan.failed).toBe(0);
+    expect(store.has("projects/1/shot-1-new.png")).toBe(true);
+  });
+});
