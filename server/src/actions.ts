@@ -7,6 +7,7 @@ import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import { EXAMPLE_PROJECT, EXAMPLE_SHOTS } from "./example";
+import { scanDeleteBlobs } from "./blobCleanupScan";
 
 const statusSchema = z.enum(schema.PROJECT_STATUSES);
 const dialogueTypeSchema = z.enum(schema.DIALOGUE_TYPES);
@@ -232,7 +233,7 @@ async function repairShots(ctx: Ctx, projectId?: number): Promise<void> {
   const now = Date.now();
   const statements: BatchItem<"sqlite">[] = Array.from({ length: 9 }, (_, i) =>
     db.run(sql`
-      INSERT INTO shots (project_id, position, shot_label, version, updated_at)
+      INSERT OR IGNORE INTO shots (project_id, position, shot_label, version, updated_at)
       SELECT p.id, ${i + 1}, ${`鏡${i + 1}`}, 1, ${now}
       FROM projects p
       WHERE (${projectId ?? null} IS NULL OR p.id = ${projectId ?? null})
@@ -257,18 +258,35 @@ async function deleteBlobTracked(ctx: Ctx, key: string, reason: string): Promise
         .values({ blobKey: key, reason })
         .onConflictDoNothing();
     } catch {
-      throw new Error(`圖片檔案清理失敗且無法記錄待清理（${key}），請稍後再試或聯絡管理者。`);
+      // 主操作已成功：不拋錯讓成功看起來像失敗，也不暴露 blob key。
+      // 回傳 false 讓呼叫端以 pendingCleanup 數量提示，之後寫入會再掃描/重試。
     }
     return false;
   }
 }
 
-/** 重試待清理清單（寫入操作開頭呼叫）。 */
+/** 重試待清理清單（寫入操作開頭呼叫）。scan: 前綴列代表掃描未完成，重新掃描該 prefix。 */
 async function processCleanup(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.blobCleanup).limit(20).catch(() => []);
   for (const row of rows) {
     try {
+      if (row.blobKey.startsWith("scan:")) {
+        const prefix = row.blobKey.slice("scan:".length);
+        const scan = await scanDeleteBlobs({
+          list: async () => (await ctx.blobs.list(prefix)).map((item) => item.key),
+          deleteOne: (key) => deleteBlobTracked(ctx, key, "待清理重掃"),
+        });
+        if (!scan.scanFailed && !scan.scanIncomplete && scan.failed === 0) {
+          await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
+        } else {
+          await db
+            .update(schema.blobCleanup)
+            .set({ attempts: row.attempts + 1 })
+            .where(eq(schema.blobCleanup.blobKey, row.blobKey));
+        }
+        continue;
+      }
       await ctx.blobs.delete(row.blobKey);
       await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
     } catch {
@@ -292,8 +310,8 @@ async function pendingCleanupCount(ctx: Ctx): Promise<number> {
 
 /* ---------------- 範例種子 ----------------
  * 行為明定：範例只種一次（app_meta.example_seeded 旗標）；
- * 使用者刪除範例後不會補回。全新 DB 第一次 listProjects（owner/edit
- * 或內部呼叫）自動種入；唯讀分享者開啟不會觸發寫入。
+ * 使用者刪除範例後不會補回。全新 DB 第一次 listProjects（owner/edit）自動種入；
+ * 唯讀分享者開啟不會觸發寫入，無 viewer 拒寫。
  */
 async function ensureExample(ctx: Ctx): Promise<{ created: boolean; projectId: number | null }> {
   const db = ctx.db<typeof schema>();
@@ -471,6 +489,48 @@ function imageDimensions(bytes: Uint8Array, mime: string): { w: number; h: numbe
   return null;
 }
 
+/** 結構完整性驗證：擋偽造檔頭的損壞圖（完整解碼由 client 上傳前執行）。 */
+function validateImageStructure(bytes: Uint8Array, mime: string): void {
+  const bad = () => {
+    throw new Error("圖片結構不完整或已損壞，請換一張完整的圖片再上傳。");
+  };
+  if (mime === "image/png") {
+    let o = 8;
+    let seenIdat = false;
+    let seenIend = false;
+    while (o + 12 <= bytes.length) {
+      const len = readU32BE(bytes, o);
+      const type = String.fromCharCode(bytes[o + 4] ?? 0, bytes[o + 5] ?? 0, bytes[o + 6] ?? 0, bytes[o + 7] ?? 0);
+      if (o + 12 + len > bytes.length) bad();
+      if (type === "IDAT") seenIdat = true;
+      if (type === "IEND") {
+        seenIend = true;
+        break;
+      }
+      o += 12 + len;
+    }
+    if (!seenIdat || !seenIend) bad();
+  } else if (mime === "image/jpeg") {
+    // 需有 SOS（掃描資料）且以 EOI 結尾。
+    let seenSos = false;
+    for (let i = 0; i + 1 < bytes.length; i++) {
+      if (bytes[i] === 0xff && bytes[i + 1] === 0xda) {
+        seenSos = true;
+        break;
+      }
+    }
+    const endsEoi =
+      bytes.length >= 2 && bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9;
+    if (!seenSos || !endsEoi) bad();
+  } else if (mime === "image/gif") {
+    if (bytes.length < 14 || bytes[bytes.length - 1] !== 0x3b) bad();
+  } else if (mime === "image/webp") {
+    const riffSize =
+      (bytes[4] ?? 0) | ((bytes[5] ?? 0) << 8) | ((bytes[6] ?? 0) << 16) | ((bytes[7] ?? 0) << 24);
+    if (riffSize + 8 > bytes.length) bad();
+  }
+}
+
 function validateImage(bytes: Uint8Array, declaredMime: string): string {
   if (bytes.length === 0) throw new Error("圖片內容是空的，請換一張再試。");
   if (bytes.length > MAX_IMAGE_BYTES) throw new Error("圖片太大（上限 12MB），請縮小後再上傳。");
@@ -481,6 +541,7 @@ function validateImage(bytes: Uint8Array, declaredMime: string): string {
   if (actual !== declaredMime) {
     throw new Error("圖片內容與宣告的格式不一致，請重新上傳原始圖片檔。");
   }
+  validateImageStructure(bytes, actual);
   const dims = imageDimensions(bytes, actual);
   if (!dims) {
     throw new Error("圖片檔頭損壞或尺寸無法驗證，請換一張完整的圖片再上傳。");
@@ -504,7 +565,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ projects: z.array(projectSummarySchema) }),
     async handler(ctx) {
-      // 種子是寫入：只有 owner/edit 或內部呼叫觸發，唯讀分享者不寫入。
+      // 種子是寫入：只有 owner/edit 觸發（無 viewer 拒寫），唯讀分享者不寫入。
       if (canWrite(ctx)) {
         await ensureExample(ctx);
         await repairShots(ctx);
@@ -697,19 +758,31 @@ export const Actions = {
         db.delete(schema.shots).where(eq(schema.shots.projectId, args.id)),
         db.delete(schema.projects).where(eq(schema.projects.id, args.id)),
       ]);
-      // 刪列後再掃描該專案的 blob：同時上傳在讀 keys 後、刪列前完成切換的
-      // 新圖也會被掃到清理，不留未追蹤孤兒。掃描失敗則把已知 keys 排入待清理並報錯。
-      const allKeys = new Set(keys);
-      try {
-        const listed = await ctx.blobs.list(`projects/${args.id}/`);
-        for (const item of listed) allKeys.add(item.key);
-      } catch {
-        for (const key of keys) await deleteBlobTracked(ctx, key, "刪除專案後清理圖片（掃描失敗）");
-        throw new Error("專案已刪除，但圖片清單掃描失敗；已知圖片已排入待清理，之後會自動重試。");
+      // 刪列後分頁掃描該專案的 blob：逐批刪除 list 回傳項目（包含已知
+      // keys）後再掃描，直到掃不到為止；同時上傳在讀 keys 後、刪列前完成
+      // 切換的新圖也會被掃到。刪除失敗記錄待清理並繼續掃下一批。
+      const scan = await scanDeleteBlobs({
+        list: async () =>
+          (await ctx.blobs.list(`projects/${args.id}/`)).map((item) => item.key),
+        deleteOne: (key) => deleteBlobTracked(ctx, key, "刪除專案後清理圖片"),
+      });
+      // 已知 keys 若不在掃描範圍內（例如掃描失敗），也逐一嘗試清理。
+      let failed = scan.failed + (scan.scanFailed ? 1 : 0) + (scan.scanIncomplete ? 1 : 0);
+      if (scan.scanIncomplete || scan.scanFailed) {
+        // 記錄掃描未完成，之後的寫入會重新掃描該專案 prefix 清理孤兒。
+        await db
+          .insert(schema.blobCleanup)
+          .values({
+            blobKey: `scan:projects/${args.id}/`,
+            reason: "刪除專案後掃描未完成，待重掃",
+          })
+          .onConflictDoNothing()
+          .catch(() => undefined);
       }
-      let failed = 0;
-      for (const key of allKeys) {
-        if (!(await deleteBlobTracked(ctx, key, "刪除專案後清理圖片"))) failed++;
+      if (scan.scanFailed) {
+        for (const key of keys) {
+          if (!(await deleteBlobTracked(ctx, key, "刪除專案後清理圖片（掃描失敗）"))) failed++;
+        }
       }
       ctx.invalidateQueries();
       return { ok: true, pendingCleanup: Math.max(failed, await pendingCleanupCount(ctx)) };
@@ -936,7 +1009,7 @@ export const Actions = {
 
   seedExample: defineAction({
     description:
-      "確保內建範例專案「哥吉虎大戰金剛肚」已種入（只種一次，刪除後不補回；owner/edit 限定，內部呼叫除外）。",
+      "確保內建範例專案「哥吉虎大戰金剛肚」已種入（只種一次，刪除後不補回；owner/edit 限定，無 viewer 拒寫）。",
     request: z.object({}),
     response: z.object({ created: z.boolean(), projectId: z.number().nullable() }),
     async handler(ctx) {

@@ -27,6 +27,7 @@ import { api, type ApiResponse } from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
 import { ImageSlot, type ProcessedImage } from "./ImageSlot";
+import { decideVersionSync, hasRealConflict } from "./versionSync";
 import {
   FIXED_RULES,
   buildFullPrompt,
@@ -802,6 +803,14 @@ function ProjectDetailView({
             點任一格跳到該格編輯；「已填」＝時間段、構圖、運鏡、動作、接續、速度、不能變的與台詞都齊全
           </span>
         </div>
+        {shots.length < 9 && (
+          <p className="mt-2 rounded-lg bg-[var(--accent-soft)] px-3 py-2 text-sm text-[var(--accent)]">
+            目前只有 {shots.length} 格（應為 9 格）。
+            {readOnly
+              ? "唯讀權限無法自動補格，請擁有者開啟一次列表或詳情即可自動補齊。"
+              : "重新整理後會自動補齊缺格。"}
+          </p>
+        )}
         <div className="mt-3 grid grid-cols-3 gap-2">
           {shots.map((shot) => (
             <button
@@ -1201,11 +1210,16 @@ function ProjectSettingsForm({
   const serverForm = projectToForm(project);
   const serverKey = JSON.stringify(serverForm);
   useEffect(() => {
-    if (!dirty) {
+    const action = decideVersionSync({
+      dirty,
+      serverKey,
+      baseServerKey: baseServerKeyRef.current,
+    });
+    if (action === "sync-form") {
       setForm(JSON.parse(serverKey) as ProjectForm);
       setBaseVersion(project.version);
       baseServerKeyRef.current = serverKey;
-    } else if (serverKey === baseServerKeyRef.current) {
+    } else if (action === "sync-version") {
       setBaseVersion(project.version);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1242,7 +1256,13 @@ function ProjectSettingsForm({
     onSuccess: (r) => {
       setDirty(false);
       setBaseVersion(r.version);
-      baseServerKeyRef.current = JSON.stringify(form);
+      // server 會 trim 標題/風格/比例，比對值先 trim 一致，避免誤判衝突。
+      baseServerKeyRef.current = JSON.stringify({
+        ...form,
+        title: form.title.trim(),
+        style: form.style.trim(),
+        aspectRatio: form.aspectRatio.trim(),
+      });
       setConflict(false);
       onSaved();
       showToast("專案設定已儲存。");
@@ -1276,7 +1296,7 @@ function ProjectSettingsForm({
         <Film className="h-5 w-5 text-[var(--accent)]" aria-hidden />
         專案設定
       </h2>
-      {dirty && project.version !== baseVersion && (
+      {hasRealConflict({ dirty, serverVersion: project.version, baseVersion, serverKey, baseServerKey: baseServerKeyRef.current }) && (
         <div role="alert" className="mt-3 rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
           <p>其他裝置或分頁已更新這個專案。你目前的編輯還沒存入，直接儲存會被擋下以免覆蓋對方。</p>
           <button
@@ -1525,12 +1545,16 @@ function ShotEditor({
   const baseServerKeyRef = useRef(JSON.stringify(shotToForm(shot)));
   const serverKey = JSON.stringify(shotToForm(shot));
   useEffect(() => {
-    if (!dirty) {
+    const action = decideVersionSync({
+      dirty,
+      serverKey,
+      baseServerKey: baseServerKeyRef.current,
+    });
+    if (action === "sync-form") {
       setForm(JSON.parse(serverKey) as ShotForm);
       setBaseVersion(shot.version);
       baseServerKeyRef.current = serverKey;
-    } else if (serverKey === baseServerKeyRef.current) {
-      // 只有 version 變（自己上傳/移除本格圖）：同步版本，不誤判衝突。
+    } else if (action === "sync-version") {
       setBaseVersion(shot.version);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1632,7 +1656,7 @@ function ShotEditor({
 
       {open && (
         <div className="border-t border-[var(--border)] px-4 py-4">
-          {dirty && shot.version !== baseVersion && (
+          {hasRealConflict({ dirty, serverVersion: shot.version, baseVersion, serverKey, baseServerKey: baseServerKeyRef.current }) && (
             <div role="alert" className="mb-4 rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-sm text-[var(--danger)]">
               <p>其他裝置或分頁已更新這一格。你目前的編輯還沒存入，直接儲存會被擋下以免覆蓋對方。</p>
               <button

@@ -121,14 +121,20 @@ async function readHeaderDimensions(file: File): Promise<{ w: number; h: number 
     return null;
   }
   if (file.type === "image/jpeg") {
+    // 分段掃描：逐段讀 segment header 並跳過中繼資料，不受前 256KB 限制，
+    // 大 EXIF/縮圖的合法 JPEG 也找得到 SOF。
     let o = 2;
-    while (o + 9 < buf.length) {
-      if (buf[o] !== 0xff) return null;
-      const marker = buf[o + 1] ?? 0;
+    for (let seg = 0; seg < 1000 && o + 4 <= file.size; seg++) {
+      const head = new Uint8Array(await file.slice(o, o + 9).arrayBuffer());
+      if (head[0] !== 0xff) return null;
+      const marker = head[1] ?? 0;
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return { h: u16be(o + 5), w: u16be(o + 7) };
+        const h = ((head[5] ?? 0) << 8) | (head[6] ?? 0);
+        const w = ((head[7] ?? 0) << 8) | (head[8] ?? 0);
+        return { w, h };
       }
-      const len = u16be(o + 2);
+      if (marker === 0xda) return null; // SOS 前沒找到 SOF
+      const len = ((head[2] ?? 0) << 8) | (head[3] ?? 0);
       if (len < 2) return null;
       o += 2 + len;
     }
