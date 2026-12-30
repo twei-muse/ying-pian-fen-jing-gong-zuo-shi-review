@@ -350,10 +350,9 @@ async function scanProjectPrefix(ctx: Ctx, prefix: string) {
   // 根 list 達 12 筆（超過活圖上限 11）可能被分頁截斷時全分區掃描。無待清理時
   // processCleanup 本就因 blob_cleanup 無列而略過。
   const rootListed = await ctx.blobs.list(prefix).catch(() => null);
-  const activePartitions =
-    rootListed === null || rootListed.length >= 12
-      ? partitions
-      : partitions.filter((part) => rootListed.some((item) => item.key.startsWith(part)));
+  // 有 scan 待清理就全分區掃描，不依賴根 list 門檻（W-SB10-01）；
+  // 成本由「無待清理列不掃描」控制。
+  const activePartitions = partitions;
   const deletedKeys = new Set<string>();
   for (const part of activePartitions) {
     const scan = await scanDeleteBlobs({
@@ -418,6 +417,28 @@ async function processCleanup(ctx: Ctx): Promise<void> {
     try {
       if (row.blobKey.startsWith("scan:")) {
         const prefix = row.blobKey.slice("scan:".length);
+        if (row.attempts >= 10) {
+          // 長期不一致（head null 等）上限策略（W-SB10-03）：轉個別 key 待清理後清 scan 列。
+          const keep = await referencedImageKeys(ctx, prefix);
+          const listed = await ctx.blobs.list(prefix).catch(() => null);
+          if (listed === null) continue; // list 失敗保留 scan 列重試，不遺失
+          let converted = true;
+          for (const item of listed) {
+            if (!keep.has(item.key)) {
+              const ok = await db
+                .insert(schema.blobCleanup)
+                .values({ blobKey: item.key, reason: "scan 上限轉個別待清理" })
+                .onConflictDoNothing()
+                .then(() => true)
+                .catch(() => false);
+              if (!ok) converted = false;
+            }
+          }
+          if (converted) {
+            await db.delete(schema.blobCleanup).where(eq(schema.blobCleanup.blobKey, row.blobKey));
+          }
+          continue;
+        }
         const scan = await scanProjectPrefix(ctx, prefix);
         scannedPrefixes.push(prefix);
         if (!scan.scanFailed && !scan.scanIncomplete && scan.failed === 0) {
@@ -557,6 +578,10 @@ const IMAGE_MIME_EXT: Record<string, string> = {
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_IMAGE_EDGE = 8000;
 const MAX_IMAGE_PIXELS = 40_000_000;
+export function oversizeMessage(format: string, w: number, h: number): string {
+  return `${format} 超過上限：長邊 ${MAX_IMAGE_EDGE}px、像素 ${MAX_IMAGE_PIXELS.toLocaleString()}（目前 ${w}×${h}），請縮小尺寸再上傳。`;
+}
+
 
 function decodeBase64(data: string): Uint8Array {
   const compact = data.replace(/\s/g, "");
@@ -810,7 +835,7 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
     // 先查尺寸上限再 inflate，串流計數上限中止。
     if (width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE || width * height > MAX_IMAGE_PIXELS) {
       throw new Error(
-        `PNG 超過上限：長邊 ${MAX_IMAGE_EDGE}px、像素 ${MAX_IMAGE_PIXELS.toLocaleString()}（目前 ${width}×${height}），請縮小尺寸再上傳。`,
+        oversizeMessage("PNG", width, height),
       );
     }
     const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : 4;
@@ -838,7 +863,7 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
     let seenSof = false;
     let seenSos = false;
     let seenEoi = false;
-    while (o + 4 <= bytes.length) {
+    while (o + 2 <= bytes.length) {
       if (bytes[o] !== 0xff) bad();
       let marker = bytes[o + 1] ?? 0;
       while (marker === 0xff) {
@@ -917,7 +942,7 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
         // 先擋大幀與總量上限，再收集 sub-blocks 做 LZW 驗證（W-SB6-04）。
         if (imgW > MAX_IMAGE_EDGE || imgH > MAX_IMAGE_EDGE || imgW * imgH > MAX_IMAGE_PIXELS) {
           throw new Error(
-            `GIF 單幀超過上限：長邊 ${MAX_IMAGE_EDGE}px、像素 ${MAX_IMAGE_PIXELS.toLocaleString()}（目前 ${imgW}×${imgH}），請縮小尺寸再上傳。`,
+            oversizeMessage("GIF 單幀", imgW, imgH),
           );
         }
         totalPixels += imgW * imgH;
@@ -973,7 +998,7 @@ async function validateImageStructure(bytes: Uint8Array, mime: string): Promise<
   }
 }
 
-async function validateImage(bytes: Uint8Array, declaredMime: string): Promise<string> {
+export async function validateImage(bytes: Uint8Array, declaredMime: string): Promise<string> {
   if (bytes.length === 0) throw new Error("圖片內容是空的，請換一張再試。");
   if (bytes.length > MAX_IMAGE_BYTES) throw new Error("圖片太大（上限 12MB），請縮小後再上傳。");
   const actual = sniffImageMime(bytes);
@@ -992,7 +1017,7 @@ async function validateImage(bytes: Uint8Array, declaredMime: string): Promise<s
     if (dims.w <= 0 || dims.h <= 0) throw new Error("圖片尺寸讀取失敗，請換一張再試。");
     if (dims.w > MAX_IMAGE_EDGE || dims.h > MAX_IMAGE_EDGE || dims.w * dims.h > MAX_IMAGE_PIXELS) {
       throw new Error(
-        `${actual === "image/jpeg" ? "JPEG" : actual === "image/webp" ? "WebP" : "圖片"} 超過上限：長邊 ${MAX_IMAGE_EDGE}px、像素 ${MAX_IMAGE_PIXELS.toLocaleString()}（目前 ${dims.w}×${dims.h}），請縮小尺寸再上傳。`,
+        oversizeMessage(actual === "image/jpeg" ? "JPEG" : actual === "image/webp" ? "WebP" : "圖片", dims.w, dims.h),
       );
     }
   }
