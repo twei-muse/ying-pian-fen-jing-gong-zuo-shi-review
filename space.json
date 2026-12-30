@@ -1,0 +1,8 @@
+{
+  "description": "一個 AI 影片生成前的前製分鏡工具，用 3×3 九宮格確認構圖、表情與動作，並彙整生成提示詞。",
+  "entry": "client/dist/index.html",
+  "name": "影片分鏡工作室",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "ying-pian-fen-jing-gong-zuo-shi"
+}

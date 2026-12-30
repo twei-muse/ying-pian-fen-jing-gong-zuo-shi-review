@@ -1,0 +1,81 @@
+@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=Noto+Serif+TC:wght@600;700;900&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --font-sans: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+  --font-serif: "Noto Serif TC", "Songti TC", serif;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #f3efe6;
+  --surface: #fffdf6;
+  --surface-2: #ece5d4;
+  --text: #23252b;
+  --dim: #6f6a5c;
+  --border: #ddd3bc;
+  --accent: #b97d10;
+  --accent-soft: #f7e7c3;
+  --on-accent: #fffdf6;
+  --teal: #0f766e;
+  --teal-soft: #d3ece7;
+  --danger: #c93a32;
+  --danger-soft: #f9e0de;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14161b;
+    --surface: #1d2027;
+    --surface-2: #262a33;
+    --text: #f0ead9;
+    --dim: #a49e8d;
+    --border: #2c303a;
+    --accent: #f5b53f;
+    --accent-soft: #3a2f16;
+    --on-accent: #231a05;
+    --teal: #3ec6a7;
+    --teal-soft: #17332c;
+    --danger: #e5534b;
+    --danger-soft: #3d1f1d;
+  }
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+  }
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+}
+
+/* 場記板斜紋 */
+.clapper-stripes {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--text) 0 14px,
+    var(--surface) 14px 28px
+  );
+}
