@@ -50,3 +50,18 @@ describe("W-SB10-04 合成檔頭逐格式觸發超限", () => {
   test("WebP", async () => { await expect(validateImage(webp, "image/webp")).rejects.toThrow(/WebP 超過上限.*9000×10/); });
   test("GIF", async () => { await expect(validateImage(gif, "image/gif")).rejects.toThrow(/GIF 單幀 超過上限.*9000×10/); });
 });
+
+describe("W-SB11-03 完整有效 PNG 位元組超限", () => {
+  test("9000x10 真 IDAT PNG 觸發超限訊息", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const raw = new Uint8Array(10 * (1 + 9000 * 3));
+    const idat = deflateSync(raw);
+    const bytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      ...chunk("IHDR", [0, 0, 0x23, 0x28, 0, 0, 0, 10, 8, 2, 0, 0, 0]),
+      ...chunk("IDAT", [...idat]),
+      ...chunk("IEND", []),
+    ]);
+    await expect(validateImage(bytes, "image/png")).rejects.toThrow(/PNG 超過上限.*9000×10/);
+  });
+});

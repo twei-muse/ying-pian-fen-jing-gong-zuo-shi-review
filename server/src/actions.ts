@@ -465,7 +465,7 @@ async function processCleanup(ctx: Ctx): Promise<void> {
         } catch {
           headFailed = true;
         }
-        if (headFailed || (meta && Date.now() - meta.createdAtMs < BLOB_GRACE_MS)) {
+        if ((headFailed && row.attempts < 20) || (meta && Date.now() - meta.createdAtMs < BLOB_GRACE_MS)) {
           await db
             .update(schema.blobCleanup)
             .set({ attempts: row.attempts + 1 })
